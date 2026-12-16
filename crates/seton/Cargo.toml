@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 log.workspace = true

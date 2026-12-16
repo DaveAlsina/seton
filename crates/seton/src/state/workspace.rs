@@ -3,6 +3,8 @@ use std::time::Duration;
 use gpui::{AppContext, Context, Entity, Subscription, Task};
 use seton_core::CoreEvent;
 
+use crate::bridge::CoreHandle;
+use crate::state::calendar::{Calendar, CalendarEvent};
 use crate::state::draft::{Draft, DraftEvent};
 use crate::state::graph::{Graph, GraphEvent};
 use crate::state::library::{Library, LibraryEvent};
@@ -14,16 +16,18 @@ pub enum ActivePane {
     Editor,
     Notes,
     Graph,
+    Calendar,
     Settings,
 }
 
-/// Root state coordinator that owns the four focused domain entities and wires
+/// Root state coordinator that owns the focused domain entities and wires
 /// all cross-entity reactions so UI views remain purely presentational.
 pub struct Workspace {
     pub draft: Entity<Draft>,
     pub library: Entity<Library>,
     pub selection: Entity<Selection>,
     pub graph: Entity<Graph>,
+    pub calendar: Entity<Calendar>,
     pub active_pane: ActivePane,
     pub toast: Option<String>,
     toast_task: Option<Task<()>>,
@@ -36,6 +40,8 @@ impl Workspace {
         let library = cx.new(|_| Library::new());
         let selection = cx.new(|_| Selection::new());
         let graph = cx.new(|_| Graph::new());
+        let today = CoreHandle::get(cx).today();
+        let calendar = cx.new(|_| Calendar::new(today));
 
         let mut subscriptions = Vec::new();
 
@@ -44,6 +50,7 @@ impl Workspace {
                 let saved = note.clone();
                 ws.library
                     .update(cx, |lib, cx| lib.upsert_saved_note(&saved, cx));
+                ws.calendar.update(cx, |cal, cx| cal.refresh(cx));
                 ws.show_toast("Note saved", cx);
             }
             DraftEvent::Deleted(note_id) => {
@@ -52,6 +59,7 @@ impl Workspace {
                     .update(cx, |lib, cx| lib.remove_deleted_note(&note_id, cx));
                 ws.selection
                     .update(cx, |sel, cx| sel.remove_note(&note_id, cx));
+                ws.calendar.update(cx, |cal, cx| cal.refresh(cx));
                 ws.show_toast("Note deleted", cx);
             }
             DraftEvent::Opened(_) => {
@@ -102,8 +110,23 @@ impl Workspace {
         subscriptions.push(cx.subscribe(&graph, |ws, _graph, event, cx| {
             if let GraphEvent::FilterRequested(labels) = event {
                 let labels = labels.clone();
+                // Tag and day filters are exclusive: picking tags drops the day.
+                if !labels.is_empty() {
+                    ws.calendar.update(cx, |cal, cx| cal.select(None, cx));
+                }
                 ws.library.update(cx, |lib, cx| lib.set_filter(labels, cx));
             }
+        }));
+
+        subscriptions.push(cx.subscribe(&calendar, |ws, _cal, event, cx| match event {
+            CalendarEvent::DaySelected(day) => {
+                let day = *day;
+                if day.is_some() && !ws.graph.read(cx).and_filter().is_empty() {
+                    ws.graph.update(cx, |g, cx| g.clear_filter(cx));
+                }
+                ws.library.update(cx, |lib, cx| lib.set_day_filter(day, cx));
+            }
+            CalendarEvent::Error(msg) => ws.show_toast(msg.clone(), cx),
         }));
 
         // Kick off initial bootstrap load from SQLite.
@@ -114,6 +137,7 @@ impl Workspace {
             library,
             selection,
             graph,
+            calendar,
             active_pane: ActivePane::Editor,
             toast: None,
             toast_task: None,

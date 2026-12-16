@@ -2,11 +2,12 @@
 //!
 //! Layout: a quiet index rail on the left (search + notes), and a single
 //! centred writing column on the right. The concept map replaces the writing
-//! column when toggled; settings slide in as a drawer over everything.
+//! column when toggled, as does the calendar; settings slide in as a drawer over everything.
 //!
 //! All state lives in `crate::state`; this module only renders it and routes
 //! input/actions into the `Workspace` entities.
 
+mod calendar;
 mod editor;
 mod graph;
 mod map;
@@ -28,10 +29,12 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 
 use crate::actions::{
-    AcceptSuggestion, AttachImage, ClearSelection, CloseOverlay, DeleteNote, ExportSelection,
-    FocusContextInput, FocusEditor, FocusSearch, NewNote, NextSuggestion, PasteImage,
-    PrevSuggestion, RefreshAllUrlTitles, RefreshFailedUrlTitles, SaveNote, SearchNext, SearchPrev,
-    ToggleGraph, TogglePreview, ToggleSettings, ToggleSidebar,
+    AcceptSuggestion, AttachImage, CalendarNextDay, CalendarNextMonth, CalendarNextWeek,
+    CalendarPrevDay, CalendarPrevMonth, CalendarPrevWeek, CalendarToday, ClearSelection,
+    CloseOverlay, DeleteNote, ExportSelection, FocusContextInput, FocusEditor, FocusSearch,
+    NewNote, NextSuggestion, PasteImage, PrevSuggestion, RefreshAllUrlTitles,
+    RefreshFailedUrlTitles, SaveNote, SearchNext, SearchPrev, ToggleCalendar, ToggleGraph,
+    TogglePreview, ToggleSettings, ToggleSidebar,
 };
 use crate::state::draft::DraftEvent;
 use crate::state::workspace::{ActivePane, Workspace};
@@ -48,6 +51,7 @@ pub struct SetonShell {
     rename_input: Entity<InputState>,
     focus_handle: FocusHandle,
     settings_focus: FocusHandle,
+    calendar_focus: FocusHandle,
     settings_open: bool,
     /// Docked rail on wide windows (user preference).
     sidebar_open: bool,
@@ -90,13 +94,14 @@ impl SetonShell {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
 
-        let (draft, library, selection, graph) = {
+        let (draft, library, selection, graph, calendar) = {
             let ws = workspace.read(cx);
             (
                 ws.draft.clone(),
                 ws.library.clone(),
                 ws.selection.clone(),
                 ws.graph.clone(),
+                ws.calendar.clone(),
             )
         };
 
@@ -106,6 +111,7 @@ impl SetonShell {
             cx.observe(&library, |_, _, cx| cx.notify()),
             cx.observe(&selection, |_, _, cx| cx.notify()),
             cx.observe(&graph, |_, _, cx| cx.notify()),
+            cx.observe(&calendar, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, window, cx| {
                 SetonTheme::install(window, cx);
                 cx.notify();
@@ -232,6 +238,7 @@ impl SetonShell {
             rename_input,
             focus_handle: cx.focus_handle(),
             settings_focus: cx.focus_handle(),
+            calendar_focus: cx.focus_handle(),
             settings_open: false,
             sidebar_open: true,
             sidebar_peek: false,
@@ -265,6 +272,10 @@ impl SetonShell {
 
     fn graph(&self, cx: &App) -> Entity<crate::state::graph::Graph> {
         self.workspace.read(cx).graph.clone()
+    }
+
+    fn calendar(&self, cx: &App) -> Entity<crate::state::calendar::Calendar> {
+        self.workspace.read(cx).calendar.clone()
     }
 
     // ── shared behaviours ───────────────────────────────────────────────
@@ -516,6 +527,102 @@ impl SetonShell {
         }
     }
 
+    fn on_toggle_calendar(
+        &mut self,
+        _: &ToggleCalendar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let showing = self.workspace.read(cx).active_pane == ActivePane::Calendar;
+        if showing {
+            self.focus_editor(window, cx);
+        } else {
+            self.settings_open = false;
+            self.workspace
+                .update(cx, |ws, cx| ws.set_active_pane(ActivePane::Calendar, cx));
+            self.calendar(cx).update(cx, |c, cx| c.refresh(cx));
+            window.focus(&self.calendar_focus);
+            cx.notify();
+        }
+    }
+
+    /// A day filter is pointless with the rail tucked away on a wide window.
+    fn reveal_rail_for_day(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let filtering = self.calendar(cx).read(cx).selected().is_some();
+        if filtering && !Self::is_narrow(window) && !self.sidebar_open {
+            self.sidebar_open = true;
+            cx.notify();
+        }
+    }
+
+    fn calendar_step(
+        &mut self,
+        step: seton_core::DayStep,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar(cx).update(cx, |c, cx| c.step(step, cx));
+        self.reveal_rail_for_day(window, cx);
+    }
+
+    fn on_calendar_prev_day(
+        &mut self,
+        _: &CalendarPrevDay,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar_step(seton_core::DayStep::Left, w, cx);
+    }
+
+    fn on_calendar_next_day(
+        &mut self,
+        _: &CalendarNextDay,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar_step(seton_core::DayStep::Right, w, cx);
+    }
+
+    fn on_calendar_prev_week(
+        &mut self,
+        _: &CalendarPrevWeek,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar_step(seton_core::DayStep::Up, w, cx);
+    }
+
+    fn on_calendar_next_week(
+        &mut self,
+        _: &CalendarNextWeek,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar_step(seton_core::DayStep::Down, w, cx);
+    }
+
+    fn on_calendar_prev_month(
+        &mut self,
+        _: &CalendarPrevMonth,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar(cx).update(cx, |c, cx| c.shift_month(-1, cx));
+    }
+
+    fn on_calendar_next_month(
+        &mut self,
+        _: &CalendarNextMonth,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.calendar(cx).update(cx, |c, cx| c.shift_month(1, cx));
+    }
+
+    fn on_calendar_today(&mut self, _: &CalendarToday, _: &mut Window, cx: &mut Context<Self>) {
+        self.calendar(cx).update(cx, |c, cx| c.jump_to_today(cx));
+    }
+
     fn on_toggle_settings(
         &mut self,
         _: &ToggleSettings,
@@ -583,7 +690,10 @@ impl SetonShell {
         } else if self.pending_delete.is_some() {
             self.pending_delete = None;
             cx.notify();
-        } else if self.workspace.read(cx).active_pane == ActivePane::Graph {
+        } else if matches!(
+            self.workspace.read(cx).active_pane,
+            ActivePane::Graph | ActivePane::Calendar
+        ) {
             self.focus_editor(window, cx);
         } else {
             cx.propagate();
@@ -713,6 +823,7 @@ impl Render for SetonShell {
 
         let main = match pane {
             ActivePane::Graph => self.render_graph(window, cx).into_any_element(),
+            ActivePane::Calendar => self.render_calendar(window, cx).into_any_element(),
             _ => self.render_editor(window, cx).into_any_element(),
         };
 
@@ -726,6 +837,14 @@ impl Render for SetonShell {
             .on_action(cx.listener(Self::on_focus_editor))
             .on_action(cx.listener(Self::on_focus_composer))
             .on_action(cx.listener(Self::on_toggle_graph))
+            .on_action(cx.listener(Self::on_toggle_calendar))
+            .on_action(cx.listener(Self::on_calendar_prev_day))
+            .on_action(cx.listener(Self::on_calendar_next_day))
+            .on_action(cx.listener(Self::on_calendar_prev_week))
+            .on_action(cx.listener(Self::on_calendar_next_week))
+            .on_action(cx.listener(Self::on_calendar_prev_month))
+            .on_action(cx.listener(Self::on_calendar_next_month))
+            .on_action(cx.listener(Self::on_calendar_today))
             .on_action(cx.listener(Self::on_toggle_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_preview))

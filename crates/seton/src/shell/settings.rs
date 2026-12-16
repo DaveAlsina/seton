@@ -162,6 +162,7 @@ impl SetonShell {
             ("Add tag or link", shortcut("T")),
             ("Attach image", shortcut("Shift+I")),
             ("Concept map", shortcut("G")),
+            ("Calendar", shortcut("D")),
             ("Show / hide notes", shortcut("B")),
             ("Export selected", shortcut("Shift+E")),
             ("Settings", shortcut(",")),

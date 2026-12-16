@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
+use chrono::{Local, NaiveDate};
 use gpui::{Context, EventEmitter, Task};
 use seton_core::logic::format::upsert_history_item;
 use seton_core::{
     DEFAULT_RECENT_LIMIT, EditableTextContext, KnownTextContext, NoteDetail, NoteSearchResult,
-    RecentNote, TextContextRelationship, UrlLabelLookup, WorkspaceBootstrap,
+    RecentNote, TextContextRelationship, UrlLabelLookup, WorkspaceBootstrap, local_date_of,
 };
 
 use crate::bridge::CoreHandle;
@@ -28,6 +29,12 @@ pub struct Library {
     active_filter_labels: Vec<String>,
     filtered_notes: Vec<RecentNote>,
     filter_loading: bool,
+    day_filter: Option<NaiveDate>,
+    day_notes: Vec<RecentNote>,
+    day_total: u32,
+    day_loading: bool,
+    day_generation: u64,
+    day_task: Option<Task<()>>,
     known_text_contexts: Vec<KnownTextContext>,
     text_context_relationships: Vec<TextContextRelationship>,
     editable_text_contexts: Vec<EditableTextContext>,
@@ -58,6 +65,12 @@ impl Library {
             active_filter_labels: Vec::new(),
             filtered_notes: Vec::new(),
             filter_loading: false,
+            day_filter: None,
+            day_notes: Vec::new(),
+            day_total: 0,
+            day_loading: false,
+            day_generation: 0,
+            day_task: None,
             known_text_contexts: Vec::new(),
             text_context_relationships: Vec::new(),
             editable_text_contexts: Vec::new(),
@@ -99,6 +112,23 @@ impl Library {
         self.filter_loading
     }
 
+    pub fn day_filter(&self) -> Option<NaiveDate> {
+        self.day_filter
+    }
+
+    pub fn day_notes(&self) -> &[RecentNote] {
+        &self.day_notes
+    }
+
+    /// Notes created on the filtered day, which may exceed `day_notes().len()`.
+    pub fn day_total(&self) -> u32 {
+        self.day_total
+    }
+
+    pub fn is_day_loading(&self) -> bool {
+        self.day_loading
+    }
+
     pub fn known_text_contexts(&self) -> &[KnownTextContext] {
         &self.known_text_contexts
     }
@@ -136,6 +166,11 @@ impl Library {
             let labels = self.active_filter_labels.clone();
             self.set_filter(labels, cx);
         }
+        if let Some(day) = self.day_filter
+            && local_date_of(&saved.created_at, &Local) == Some(day)
+        {
+            self.set_day_filter(Some(day), cx);
+        }
         cx.emit(LibraryEvent::ResultsChanged);
         cx.notify();
     }
@@ -144,6 +179,11 @@ impl Library {
         self.recent.retain(|n| n.id != note_id);
         self.search_results.retain(|n| n.id != note_id);
         self.filtered_notes.retain(|n| n.id != note_id);
+        let before = self.day_notes.len();
+        self.day_notes.retain(|n| n.id != note_id);
+        if self.day_notes.len() < before {
+            self.day_total = self.day_total.saturating_sub(1);
+        }
         if self.active_search_index >= self.search_results.len() {
             self.active_search_index = self.search_results.len().saturating_sub(1);
         }
@@ -242,6 +282,45 @@ impl Library {
 
     pub fn clear_filter(&mut self, cx: &mut Context<Self>) {
         self.set_filter(Vec::new(), cx);
+    }
+
+    /// Filters the rail to notes created on `day` (local time); `None` clears.
+    pub fn set_day_filter(&mut self, day: Option<NaiveDate>, cx: &mut Context<Self>) {
+        self.day_filter = day;
+        self.day_generation = self.day_generation.wrapping_add(1);
+        let generation = self.day_generation;
+
+        let Some(day) = day else {
+            self.day_task = None;
+            self.day_notes.clear();
+            self.day_total = 0;
+            self.day_loading = false;
+            cx.emit(LibraryEvent::ResultsChanged);
+            cx.notify();
+            return;
+        };
+
+        self.day_loading = true;
+        let core = CoreHandle::get(cx);
+        self.day_task = Some(cx.spawn(async move |this, cx| {
+            let result = core.filter_notes_by_day(day).await;
+            let _ = this.update(cx, |lib, cx| {
+                if lib.day_generation != generation {
+                    return;
+                }
+                lib.day_loading = false;
+                match result {
+                    Ok(day_notes) => {
+                        lib.day_notes = day_notes.notes;
+                        lib.day_total = day_notes.total;
+                        cx.emit(LibraryEvent::ResultsChanged);
+                    }
+                    Err(err) => cx.emit(LibraryEvent::Error(err.to_string())),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub fn refresh_metadata(&mut self, cx: &mut Context<Self>) {

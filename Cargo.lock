@@ -5505,6 +5505,7 @@ dependencies = [
 name = "seton"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gpui",
  "gpui-component",
  "log",

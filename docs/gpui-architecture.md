@@ -18,7 +18,7 @@ When redesigning the UI, **primarily replace `crates/seton/src/shell/` and `crat
 
 ### State Entities (`crates/seton/src/state/`)
 
-`Workspace` owns four focused GPUI `Entity`s, a single-slot `toast: Option<String>`, and wires all cross-entity reactions:
+`Workspace` owns five focused GPUI `Entity`s, a single-slot `toast: Option<String>`, and wires all cross-entity reactions:
 
 1. **`Draft` (`state/draft.rs`)**
    - Read: `editing_note_id()`, `body()`, `contexts()`, `context_input_draft()`, `active_suggestion_index()`, `is_dirty()`, `is_saving()`, `request_analysis_after_save()`, `suggestions(known, rels)`
@@ -27,8 +27,8 @@ When redesigning the UI, **primarily replace `crates/seton/src/shell/` and `crat
    - **Sticky-context & save rule:** after saving, contexts stay attached for the next note; pressing Save with an empty body clears sticky text/URL contexts, OR emits `Warning` if an image context is attached without body text.
 
 2. **`Library` (`state/library.rs`)**
-   - Read: `recent()`, `query()`, `search_results()`, `active_search_index()`, `active_filter_labels()`, `filtered_notes()`, `is_filter_loading()`, `known_text_contexts()`, `text_context_relationships()`, `editable_text_contexts()`, `url_label(url)`
-   - Mutate: `set_query`, `move_search_selection`, `set_filter`, `clear_filter`, `refresh_metadata`, `rename_text_context`, `refresh_failed_url_titles`, `refresh_all_url_titles`
+   - Read: `recent()`, `query()`, `search_results()`, `active_search_index()`, `active_filter_labels()`, `filtered_notes()`, `is_filter_loading()`, `day_filter()`, `day_notes()`, `day_total()`, `is_day_loading()`, `known_text_contexts()`, `text_context_relationships()`, `editable_text_contexts()`, `url_label(url)`
+   - Mutate: `set_query`, `move_search_selection`, `set_filter`, `clear_filter`, `set_day_filter`, `refresh_metadata`, `rename_text_context`, `refresh_failed_url_titles`, `refresh_all_url_titles`
    - Events (`LibraryEvent`): `MetadataChanged` (rebuilds `Graph`), `ResultsChanged`, `ContextRenamed`, `UrlRefreshQueued`, `Error(String)`.
    - Search results return `HighlightedText { text, highlights: Vec<Range<usize>> }` (UTF-8 char-boundary byte ranges ready for `gpui::StyledText::with_highlights`, zero HTML).
 
@@ -41,15 +41,21 @@ When redesigning the UI, **primarily replace `crates/seton/src/shell/` and `crat
    - Read: `snapshot()` (`ConceptGraphSnapshot { nodes, edges, degree_map }`), `focus()`, `and_filter()`
    - Mutate: `focus_node`, `focus_edge`, `toggle_filter_label`, `set_filter_labels`, `clear_filter` (use `Graph` as the single mutator for tag AND-filtering; `Workspace` propagates `GraphEvent::FilterRequested` to `Library`).
 
+5. **`Calendar` (`state/calendar.rs`)**
+   - Read: `month()`, `cursor()`, `selected()`, `today()`, `grid()` (42-cell `MonthGrid`, Monday-start)
+   - Mutate: `refresh` (reloads today + visible month counts), `shift_month`, `jump_to_today`, `step(DayStep)` (moves and selects), `select(Option<NaiveDate>)`, `toggle(date)`
+   - Events (`CalendarEvent`): `DaySelected(Option<NaiveDate>)`, `Error(String)`. `Calendar` is the single mutator of the day filter; `Workspace` forwards `DaySelected` to `Library::set_day_filter`. Tag and day filters are mutually exclusive (selecting one clears the other). Counts are refreshed on every `DraftEvent::Saved` / `Deleted`; `Library` re-runs the day filter when a saved note's local `created_at` date matches it.
+
 ### Actions & Key Contexts (`crates/seton/src/actions.rs`)
-- Key contexts: `"Workspace"` (root), `"Editor"` (prose input), `"Search"` (search input), `"ContextInput"` (tag/URL composer), `"Settings"` (drawer). Bindings that must beat gpui-component's own `Input` bindings (Tab, Up/Down, Ctrl+Enter, Ctrl+V) are scoped `"<Wrapper> > Input"` and registered after `gpui_component::init`, so they win the same-depth tie; handlers that don't apply call `cx.propagate()` to fall through.
-- Actions: `NewNote`, `SaveNote`, `DeleteNote`, `FocusSearch`, `FocusEditor`, `FocusContextInput`, `ExportSelection`, `ToggleGraph`, `ToggleSettings`, `ToggleSidebar`, `CloseOverlay`, `AcceptSuggestion`, `NextSuggestion`, `PrevSuggestion`, `SearchNext`, `SearchPrev`, `PasteImage`, `AttachImage`, `ClearSelection`, `RefreshFailedUrlTitles`, `RefreshAllUrlTitles`.
+- Key contexts: `"Workspace"` (root), `"Editor"` (prose input), `"Search"` (search input), `"ContextInput"` (tag/URL composer), `"Settings"` (drawer), `"Calendar"` (month grid: arrows move days, PgUp/PgDn months, `T` today). Bindings that must beat gpui-component's own `Input` bindings (Tab, Up/Down, Ctrl+Enter, Ctrl+V) are scoped `"<Wrapper> > Input"` and registered after `gpui_component::init`, so they win the same-depth tie; handlers that don't apply call `cx.propagate()` to fall through.
+- Actions: `NewNote`, `SaveNote`, `DeleteNote`, `FocusSearch`, `FocusEditor`, `FocusContextInput`, `ExportSelection`, `ToggleGraph`, `ToggleCalendar` (Ctrl/⌘+D), `CalendarPrevDay`, `CalendarNextDay`, `CalendarPrevWeek`, `CalendarNextWeek`, `CalendarPrevMonth`, `CalendarNextMonth`, `CalendarToday`, `ToggleSettings`, `ToggleSidebar`, `CloseOverlay`, `AcceptSuggestion`, `NextSuggestion`, `PrevSuggestion`, `SearchNext`, `SearchPrev`, `PasteImage`, `AttachImage`, `ClearSelection`, `RefreshFailedUrlTitles`, `RefreshAllUrlTitles`.
 
 ### Shell (`crates/seton/src/shell/`)
 - `mod.rs` — `SetonShell` root view: input buffers, state subscriptions, action handlers, toast.
-- `sidebar.rs` — index rail: wordmark, search, recent / filtered / FTS results, selection + export.
+- `sidebar.rs` — index rail: wordmark, search, recent / tag-filtered / day-filtered / FTS results, selection + export.
 - `editor.rs` — writing column, status line, context dock (tags, links, image thumbnails, suggestion belt).
 - `graph.rs` — concept map (ringed co-occurrence layout on a canvas) + explorer panel driving the AND-filter.
+- `calendar.rs` — month grid (ink-dot density per day, prev/next/Today) driving the rail's day filter.
 - `settings.rs` — settings drawer (analysis toggle, URL title refresh, tag rename, shortcuts, vault path).
 - `widgets.rs` — shared presentational pieces. Tokens live in `crate::theme::SetonTheme` (light/dark follows the window appearance; fonts are resolved against installed families).
 

@@ -12,8 +12,9 @@ use seton_core::HighlightedText;
 use seton_core::logic::format::format_history_timestamp;
 
 use super::SetonShell;
+use super::calendar::day_caption;
 use super::widgets::{check_box, eyebrow, ghost_button, kbd, meta, shortcut};
-use crate::actions::{ToggleGraph, ToggleSettings};
+use crate::actions::{ToggleCalendar, ToggleGraph, ToggleSettings};
 use crate::state::workspace::ActivePane;
 use crate::theme::SetonTheme;
 
@@ -56,6 +57,7 @@ impl SetonShell {
 
         let query = library.query().trim().to_string();
         let filter = library.active_filter_labels().to_vec();
+        let day = library.day_filter();
         let searching = !query.is_empty();
 
         let rows: Vec<Row> = if searching {
@@ -74,6 +76,23 @@ impl SetonShell {
                     } else {
                         hit.matched_tags.iter().map(|m| m.text.clone()).collect()
                     },
+                })
+                .collect()
+        } else if day.is_some() {
+            // Day view: show when each note was written, so the rail's dates
+            // agree with the selected calendar day.
+            library
+                .day_notes()
+                .iter()
+                .map(|n| Row {
+                    id: n.id.clone(),
+                    preview: HighlightedText::plain(n.preview.clone()),
+                    date: format_history_timestamp(&n.created_at),
+                    tags: n
+                        .text_context_labels
+                        .iter()
+                        .map(HighlightedText::plain)
+                        .collect(),
                 })
                 .collect()
         } else {
@@ -118,6 +137,36 @@ impl SetonShell {
                     },
                 )
                 .into_any_element()
+            } else if let Some(day) = day {
+                let day_loading = library.is_day_loading();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .items_center()
+                            .child(meta(&t).text_color(t.accent).child(day_caption(
+                                day,
+                                rows.len(),
+                                library.day_total(),
+                            )))
+                            .when(day_loading, |el| el.child(eyebrow(&t, "…")))
+                            .when(!day_loading && rows.is_empty(), |el| {
+                                el.child(eyebrow(&t, "· nothing"))
+                            }),
+                    )
+                    .child(
+                        ghost_button(&t, "clear-day", "Clear")
+                            .text_size(t.meta_size)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.calendar(cx).update(cx, |c, cx| c.select(None, cx));
+                            })),
+                    )
+                    .into_any_element()
             } else if !filter.is_empty() {
                 div()
                     .flex()
@@ -252,6 +301,7 @@ impl SetonShell {
         };
 
         let map_active = pane == ActivePane::Graph;
+        let calendar_active = pane == ActivePane::Calendar;
 
         div()
             .flex()
@@ -292,6 +342,15 @@ impl SetonShell {
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_toggle_graph(&ToggleGraph, window, cx);
+                                    })),
+                            )
+                            .child(
+                                ghost_button(&t, "nav-calendar", "Calendar")
+                                    .when(calendar_active, |el| {
+                                        el.bg(t.accent_soft).text_color(t.accent)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.on_toggle_calendar(&ToggleCalendar, window, cx);
                                     })),
                             )
                             .child(
