@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -19,7 +20,7 @@ use gpui::{
     SharedString, Size, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
     Window, div, img, px, relative, size,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use seton_core::logic::contexts::{DraftCaptureContext, DraftImage};
 use seton_core::logic::suggestions::SuggestionKind;
 
@@ -33,7 +34,11 @@ use crate::state::workspace::Workspace;
 use crate::theme::SetonTheme;
 
 /// Default window dimensions for the floating quick-capture overlay.
-pub const CAPTURE_SIZE: Size<Pixels> = size(px(640.0), px(248.0));
+pub const CAPTURE_SIZE: Size<Pixels> = size(px(640.0), px(224.0));
+
+/// Grace window after opening so compositor floating/repositioning cannot
+/// accidentally trigger blur-dismiss.
+const BLUR_DISMISS_GRACE: Duration = Duration::from_millis(300);
 
 /// Most suggestions shown at once; the belt never wraps.
 const BELT_LIMIT: usize = 6;
@@ -41,11 +46,12 @@ const BELT_LIMIT: usize = 6;
 pub struct CaptureView {
     workspace: Entity<Workspace>,
     capture: Entity<QuickCapture>,
-    body_input: Entity<InputState>,
+    body_input: Entity<TextareaState>,
     context_input: Entity<InputState>,
     focus_handle: FocusHandle,
     needs_initial_focus: bool,
     armed_blur_dismiss: bool,
+    opened_at: Instant,
     /// Decoded clipboard images, keyed by their byte buffer's address.
     pasted_images: HashMap<usize, Arc<Image>>,
     _subscriptions: Vec<Subscription>,
@@ -65,8 +71,7 @@ impl CaptureView {
         let initial_body = draft.read(cx).body().to_string();
 
         let body_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx)
-                .multi_line(true)
+            let mut state = TextareaState::new(window, cx)
                 .soft_wrap(true)
                 .placeholder("Capture a thought…");
             if !initial_body.is_empty() {
@@ -139,11 +144,12 @@ impl CaptureView {
         ));
 
         // Wofi-style dismiss on blur: armed after the window first activates,
-        // suppressed while an OS file picker is open or a save is in flight.
+        // suppressed during the initial compositor-placement grace period and
+        // while an OS file picker is open or a save is in flight.
         subscriptions.push(cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
                 view.armed_blur_dismiss = true;
-            } else if view.armed_blur_dismiss {
+            } else if view.armed_blur_dismiss && view.opened_at.elapsed() >= BLUR_DISMISS_GRACE {
                 let cap = view.capture.read(cx);
                 if !cap.is_picking_image() && !cap.is_saving(cx) {
                     view.capture.update(cx, |c, cx| c.dismiss_from_blur(cx));
@@ -159,13 +165,14 @@ impl CaptureView {
             focus_handle: cx.focus_handle(),
             needs_initial_focus: true,
             armed_blur_dismiss: false,
+            opened_at: Instant::now(),
             pasted_images: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
 
     pub fn focus_body(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.body_input.read(cx).focus_handle(cx).focus(window);
+        self.body_input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
     /// Attaches the required `QuickCapture` key context, focus handle, and
@@ -276,7 +283,10 @@ impl CaptureView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.context_input.read(cx).focus_handle(cx).focus(window);
+        self.context_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
     }
 
     fn on_paste_image(&mut self, _: &PasteImage, _window: &mut Window, cx: &mut Context<Self>) {
@@ -707,7 +717,7 @@ impl Render for CaptureView {
                     .right(px(20.0))
                     .font_family(t.prose_font.clone())
                     .child(
-                        Input::new(&self.body_input)
+                        Textarea::new(&self.body_input)
                             .appearance(false)
                             .h_full()
                             .text_size(px(17.0))

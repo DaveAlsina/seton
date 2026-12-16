@@ -394,5 +394,7 @@ fn image_format_meta(format: ImageFormat) -> (&'static str, &'static str) {
         ImageFormat::Bmp => ("image/bmp", "bmp"),
         ImageFormat::Svg => ("image/svg+xml", "svg"),
         ImageFormat::Tiff => ("image/tiff", "tiff"),
+        ImageFormat::Ico => ("image/x-icon", "ico"),
+        ImageFormat::Pnm => ("image/x-portable-anymap", "pnm"),
     }
 }

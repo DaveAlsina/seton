@@ -60,11 +60,22 @@ pub struct OpenRailSlot {
 /// the input's default behaviour.
 pub fn bind_default_keys(cx: &mut App) {
     // Quick-open the first ten rail rows: secondary-1 … secondary-9, secondary-0.
-    cx.bind_keys((0..=9u8).flat_map(|digit| {
-        let keys = format!("secondary-{digit}");
+    const RAIL_KEYS: [(u8, &str); 10] = [
+        (0, "secondary-0"),
+        (1, "secondary-1"),
+        (2, "secondary-2"),
+        (3, "secondary-3"),
+        (4, "secondary-4"),
+        (5, "secondary-5"),
+        (6, "secondary-6"),
+        (7, "secondary-7"),
+        (8, "secondary-8"),
+        (9, "secondary-9"),
+    ];
+    cx.bind_keys(RAIL_KEYS.into_iter().flat_map(|(digit, keys)| {
         [
-            KeyBinding::new(&keys, OpenRailSlot { digit }, Some("Workspace")),
-            KeyBinding::new(&keys, OpenRailSlot { digit }, Some("Workspace > Input")),
+            KeyBinding::new(keys, OpenRailSlot { digit }, Some("Workspace")),
+            KeyBinding::new(keys, OpenRailSlot { digit }, Some("Workspace > Input")),
         ]
     }));
     cx.bind_keys([

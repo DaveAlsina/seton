@@ -197,12 +197,10 @@ impl SetonTheme {
     }
 
     /// Resolves fonts against what's installed, picks a palette that matches the
-    /// window's appearance, and installs both Seton's and gpui-component's theme.
+    /// window's appearance (with Linux desktop dark-mode fallback), and installs
+    /// both Seton's and gpui-component's theme.
     pub fn install(window: &Window, cx: &mut App) {
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
+        let dark = detect_dark_mode(window.appearance());
         let available = cx.text_system().all_font_names();
         let prose = pick_font(&available, PROSE_FONTS, "serif");
         let ui = pick_font(&available, UI_FONTS, ".SystemUIFont");
@@ -259,4 +257,69 @@ impl SetonTheme {
         c.link_hover = self.fg;
         c.blue = self.accent;
     }
+}
+
+fn detect_dark_mode(appearance: WindowAppearance) -> bool {
+    if matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_prefers_dark()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_prefers_dark() -> bool {
+    use std::sync::OnceLock;
+
+    static PREFERS_DARK: OnceLock<bool> = OnceLock::new();
+    *PREFERS_DARK.get_or_init(|| {
+        if let Ok(gtk_theme) = std::env::var("GTK_THEME")
+            && gtk_theme.to_ascii_lowercase().contains("dark")
+        {
+            return true;
+        }
+
+        if let Ok(output) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+            if stdout.contains("prefer-dark") {
+                return true;
+            }
+            if stdout.contains("prefer-light") {
+                return false;
+            }
+        }
+
+        if let Some(config_dir) = dirs::config_dir() {
+            for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+                if let Ok(contents) = std::fs::read_to_string(config_dir.join(rel)) {
+                    for line in contents.lines() {
+                        let trimmed = line.trim();
+                        if let Some((key, val)) = trimmed.split_once('=')
+                            && key.trim() == "gtk-application-prefer-dark-theme"
+                        {
+                            let v = val.trim().to_ascii_lowercase();
+                            if v == "1" || v == "true" {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        false
+    })
 }

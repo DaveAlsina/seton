@@ -7,9 +7,11 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Bounds, Entity, Global, Subscription, WindowBounds, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, px, size,
+    App, AppContext, Bounds, Entity, Global, Subscription, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, px, size,
 };
+#[cfg(target_os = "linux")]
+use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_component::Root;
 use seton_core::{CapturePrefill, IpcCommand, IpcRequest};
 
@@ -99,19 +101,25 @@ impl AppState {
             ..Default::default()
         };
 
-        match cx.open_window(options, move |window, cx| {
-            SetonTheme::install(window, cx);
-            let shell = cx.new(|cx| SetonShell::new(workspace.clone(), window, cx));
-            cx.new(|cx| Root::new(shell, window, cx))
-        }) {
-            Ok(handle) => {
-                cx.global_mut::<Self>().main_window = Some(handle);
-                cx.activate(true);
-            }
-            Err(err) => {
-                log::error!("failed to open Seton main window: {err}");
-            }
-        }
+        cx.spawn(async move |cx| {
+            let result = cx
+                .open_window(options, move |window, cx| {
+                    SetonTheme::install(window, cx);
+                    let shell = cx.new(|cx| SetonShell::new(workspace.clone(), window, cx));
+                    cx.new(|cx| Root::new(shell, window, cx))
+                })
+                .await;
+            cx.update(|cx| match result {
+                Ok(handle) => {
+                    cx.global_mut::<Self>().main_window = Some(handle);
+                    cx.activate(true);
+                }
+                Err(err) => {
+                    log::error!("failed to open Seton main window: {err}");
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn handle_capture(toggle: bool, prefill: CapturePrefill, cx: &mut App) {
@@ -177,15 +185,7 @@ impl AppState {
             .map(|d| d.id());
         let bounds = Bounds::centered(display_id, CAPTURE_SIZE, cx);
 
-        let kind = if cfg!(target_os = "macos") {
-            // On macOS, PopUp creates a non-activating NSPanel across all
-            // Spaces (Spotlight behavior), returning focus automatically on close.
-            WindowKind::PopUp
-        } else {
-            WindowKind::Normal
-        };
-
-        let options = WindowOptions {
+        let make_options = move |kind: WindowKind| WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             focus: true,
@@ -195,30 +195,86 @@ impl AppState {
             is_resizable: false,
             is_minimizable: false,
             display_id,
+            window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             app_id: Some(CAPTURE_APP_ID.into()),
             window_min_size: Some(CAPTURE_SIZE),
             ..Default::default()
         };
 
-        match cx.open_window(options, move |window, cx| {
-            SetonTheme::install(window, cx);
-            let view = cx.new(|cx| CaptureView::new(workspace.clone(), window, cx));
-            cx.new(|cx| Root::new(view, window, cx))
-        }) {
-            Ok(handle) => {
-                cx.global_mut::<Self>().capture_window = Some(handle);
-                let _ = handle.update(cx, |_, window, _| {
-                    window.activate_window();
+        cx.spawn(async move |cx| {
+            #[cfg(target_os = "linux")]
+            let result = {
+                let layer_kind = WindowKind::LayerShell(LayerShellOptions {
+                    namespace: CAPTURE_APP_ID.into(),
+                    layer: Layer::Overlay,
+                    anchor: Anchor::TOP,
+                    exclusive_zone: None,
+                    exclusive_edge: None,
+                    margin: Some((px(48.0), px(0.0), px(0.0), px(0.0))),
+                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
                 });
-                if cfg!(not(target_os = "macos")) {
-                    cx.activate(true);
+                let ws_layer = workspace.clone();
+                let first = cx
+                    .open_window(make_options(layer_kind), move |window, cx| {
+                        SetonTheme::install(window, cx);
+                        let view = cx.new(|cx| CaptureView::new(ws_layer.clone(), window, cx));
+                        cx.new(|cx| Root::new(view, window, cx))
+                    })
+                    .await;
+                match first {
+                    Ok(handle) => Ok(handle),
+                    Err(_) => {
+                        let ws_fallback = workspace.clone();
+                        cx.open_window(make_options(WindowKind::Normal), move |window, cx| {
+                            SetonTheme::install(window, cx);
+                            let view =
+                                cx.new(|cx| CaptureView::new(ws_fallback.clone(), window, cx));
+                            cx.new(|cx| Root::new(view, window, cx))
+                        })
+                        .await
+                    }
                 }
-            }
-            Err(err) => {
-                log::error!("failed to open Seton quick-capture window: {err}");
-            }
-        }
+            };
+
+            #[cfg(target_os = "macos")]
+            let result = {
+                let ws = workspace.clone();
+                cx.open_window(make_options(WindowKind::PopUp), move |window, cx| {
+                    SetonTheme::install(window, cx);
+                    let view = cx.new(|cx| CaptureView::new(ws.clone(), window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                })
+                .await
+            };
+
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let result = {
+                let ws = workspace.clone();
+                cx.open_window(make_options(WindowKind::Normal), move |window, cx| {
+                    SetonTheme::install(window, cx);
+                    let view = cx.new(|cx| CaptureView::new(ws.clone(), window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                })
+                .await
+            };
+
+            cx.update(|cx| match result {
+                Ok(handle) => {
+                    cx.global_mut::<Self>().capture_window = Some(handle);
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                    if cfg!(not(target_os = "macos")) {
+                        cx.activate(true);
+                    }
+                }
+                Err(err) => {
+                    log::error!("failed to open Seton quick-capture window: {err}");
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn close_capture(cx: &mut App) {

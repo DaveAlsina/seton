@@ -28,7 +28,7 @@ use gpui::{
     ModifiersChangedEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, ease_out_quint, px,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
 
 use crate::actions::{
     AcceptSuggestion, AttachImage, CalendarNextDay, CalendarNextMonth, CalendarNextWeek,
@@ -50,13 +50,13 @@ const RAIL_BREAKPOINT: f32 = 900.0;
 const SLOT_HINT_DELAY: Duration = Duration::from_millis(220);
 
 /// True when only the platform's primary modifier (Ctrl, or ⌘ on macOS) is down.
-fn primary_modifier_alone(m: &Modifiers) -> bool {
-    m.secondary() && m.number_of_modifiers() == 1
+fn primary_modifier_alone(m: &Modifiers, cx: &gpui::App) -> bool {
+    m.secondary(cx) && m.number_of_modifiers() == 1
 }
 
 pub struct SetonShell {
     workspace: Entity<Workspace>,
-    editor_input: Entity<InputState>,
+    editor_input: Entity<TextareaState>,
     context_input: Entity<InputState>,
     search_input: Entity<InputState>,
     rename_input: Entity<InputState>,
@@ -100,8 +100,7 @@ impl Focusable for SetonShell {
 impl SetonShell {
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .multi_line(true)
+            TextareaState::new(window, cx)
                 .soft_wrap(true)
                 .placeholder("Start writing…")
         });
@@ -200,7 +199,9 @@ impl SetonShell {
                         this.draft(cx)
                             .update(cx, |d, cx| d.set_context_input_draft(value, cx));
                     }
-                    InputEvent::PressEnter { secondary: false } => {
+                    InputEvent::PressEnter {
+                        secondary: false, ..
+                    } => {
                         this.commit_composer(false, window, cx);
                     }
                     _ => {}
@@ -241,7 +242,7 @@ impl SetonShell {
                         this.library(cx)
                             .update(cx, |lib, cx| lib.rename_text_context(id, next, cx));
                     }
-                    window.focus(&this.settings_focus);
+                    window.focus(&this.settings_focus, cx);
                     cx.notify();
                 }
             }),
@@ -361,7 +362,7 @@ impl SetonShell {
     fn set_preview(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.preview = on;
         if on {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         } else {
             self.editor_input.update(cx, |i, cx| i.focus(window, cx));
         }
@@ -384,7 +385,7 @@ impl SetonShell {
         self.sidebar_peek = false;
         self.draft(cx).update(cx, |d, cx| d.open(id, cx));
         // Keep keyboard focus in the window (not the list) while it loads.
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
     }
 
     // ── rail keyboard: quick-open slots, cursor, hold-to-reveal badges ──
@@ -448,7 +449,7 @@ impl SetonShell {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !primary_modifier_alone(&event.modifiers) {
+        if !primary_modifier_alone(&event.modifiers, cx) {
             self.hide_slot_hints(cx);
         } else if !self.slot_hints && self.slot_hints_task.is_none() {
             self.slot_hints_task = Some(cx.spawn(async move |this, cx| {
@@ -630,7 +631,7 @@ impl SetonShell {
             self.settings_open = false;
             self.workspace
                 .update(cx, |ws, cx| ws.set_active_pane(ActivePane::Graph, cx));
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
@@ -649,7 +650,7 @@ impl SetonShell {
             self.workspace
                 .update(cx, |ws, cx| ws.set_active_pane(ActivePane::Calendar, cx));
             self.calendar(cx).update(cx, |c, cx| c.refresh(cx));
-            window.focus(&self.calendar_focus);
+            window.focus(&self.calendar_focus, cx);
             cx.notify();
         }
     }
@@ -767,7 +768,7 @@ impl SetonShell {
             self.close_settings(window, cx);
         } else {
             self.settings_open = true;
-            window.focus(&self.settings_focus);
+            window.focus(&self.settings_focus, cx);
             cx.notify();
         }
     }
@@ -778,7 +779,7 @@ impl SetonShell {
         if self.workspace.read(cx).active_pane == ActivePane::Editor {
             self.editor_input.update(cx, |i, cx| i.focus(window, cx));
         } else {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         }
         cx.notify();
     }
@@ -803,7 +804,7 @@ impl SetonShell {
             if writing {
                 self.editor_input.update(cx, |i, cx| i.focus(window, cx));
             } else {
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
             }
         }
         cx.notify();
@@ -812,7 +813,7 @@ impl SetonShell {
     fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         if self.renaming.is_some() {
             self.renaming = None;
-            window.focus(&self.settings_focus);
+            window.focus(&self.settings_focus, cx);
             cx.notify();
         } else if self.settings_open {
             self.close_settings(window, cx);
@@ -947,7 +948,7 @@ impl Render for SetonShell {
         // Safety net: if the focused element disappeared (hidden rail, closed
         // drawer, deleted row), keep shortcuts alive by focusing the shell.
         if window.focused(cx).is_none() {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         }
 
         let main = match pane {

@@ -28,12 +28,9 @@ pub fn spawn_core_event_pump(
 ) {
     cx.spawn(async move |cx| {
         while let Some(event) = rx.recv().await {
-            let update_result = workspace.update(cx, |ws, cx| {
+            workspace.update(cx, |ws, cx| {
                 ws.handle_core_event(event, cx);
             });
-            if update_result.is_err() {
-                break;
-            }
         }
     })
     .detach();
@@ -43,12 +40,9 @@ pub fn spawn_core_event_pump(
 pub fn spawn_ipc_pump(mut rx: mpsc::UnboundedReceiver<IpcRequest>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(request) = rx.recv().await {
-            let res = cx.update(|cx| {
+            cx.update(|cx| {
                 AppState::handle_ipc_request(request, cx);
             });
-            if res.is_err() {
-                break;
-            }
         }
     })
     .detach();

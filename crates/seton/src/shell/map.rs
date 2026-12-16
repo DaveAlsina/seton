@@ -14,7 +14,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Bounds, Context, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point,
-    ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px,
 };
 use seton_core::logic::graph::{ConceptGraphSnapshot, GraphFocus};
 
@@ -383,7 +383,7 @@ impl SetonShell {
         cx.notify();
     }
 
-    fn map_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn map_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
         let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
         if dy == 0.0 {
             return;
@@ -656,7 +656,7 @@ impl SetonShell {
             .border_1()
             .border_color(t.hairline)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 ghost_button(t, "zoom-out", "−").on_click(cx.listener(|this, _, _, cx| {
                     this.map.zoom_center(1.0 / 1.25);
@@ -719,8 +719,8 @@ impl SetonShell {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| this.map_mouse_up(ev, cx)),
             )
-            .on_scroll_wheel(
-                cx.listener(|this, ev: &ScrollWheelEvent, _, cx| this.map_scroll(ev, cx)),
+            .on_scroll(
+                cx.listener(|this, ev: &ScrollEvent, _, cx| this.map_scroll(ev, cx)),
             )
             .child(edges_canvas)
             .children(nodes)

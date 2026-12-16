@@ -164,21 +164,21 @@ impl SetonShell {
                     .child(ghost_button(&t, "calendar-prev", "‹").on_click(cx.listener(
                         |this, _, window, cx| {
                             this.calendar(cx).update(cx, |c, cx| c.shift_month(-1, cx));
-                            window.focus(&this.calendar_focus);
+                            window.focus(&this.calendar_focus, cx);
                         },
                     )))
                     .child(
                         ghost_button(&t, "calendar-today", "Today").on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.calendar(cx).update(cx, |c, cx| c.jump_to_today(cx));
-                                window.focus(&this.calendar_focus);
+                                window.focus(&this.calendar_focus, cx);
                             },
                         )),
                     )
                     .child(ghost_button(&t, "calendar-next", "›").on_click(cx.listener(
                         |this, _, window, cx| {
                             this.calendar(cx).update(cx, |c, cx| c.shift_month(1, cx));
-                            window.focus(&this.calendar_focus);
+                            window.focus(&this.calendar_focus, cx);
                         },
                     ))),
             );
@@ -336,7 +336,7 @@ impl SetonShell {
             .when(is_selected, |el| el.bg(t.accent_soft))
             .when(!is_selected, |el| el.hover(move |s| s.bg(hover)))
             .on_click(cx.listener(move |this, _, window, cx| {
-                window.focus(&this.calendar_focus);
+                window.focus(&this.calendar_focus, cx);
                 this.calendar(cx).update(cx, |c, cx| c.toggle(date, cx));
                 this.reveal_rail_for_day(window, cx);
             }))

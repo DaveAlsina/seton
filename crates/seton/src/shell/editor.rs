@@ -8,7 +8,7 @@ use gpui::{
     AnyElement, Context, Focusable, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px, relative,
 };
-use gpui_component::input::Input;
+use gpui_component::input::{Input, Textarea};
 use seton_core::logic::contexts::{DraftCaptureContext, DraftImage};
 use seton_core::logic::format::format_history_timestamp;
 use seton_core::logic::suggestions::SuggestionKind;
@@ -169,7 +169,7 @@ impl SetonShell {
                     .child(if self.preview {
                         self.render_preview(&t, &body, window, cx)
                     } else {
-                        Input::new(&self.editor_input)
+                        Textarea::new(&self.editor_input)
                             .appearance(false)
                             .h_full()
                             .text_size(t.prose_size)

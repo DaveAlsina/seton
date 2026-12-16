@@ -108,8 +108,6 @@ impl SetonShell {
                 Block::Markdown(md) => TextView::markdown(
                     SharedString::from(format!("preview-md-{ix}-{}", text_w as i32)),
                     md,
-                    window,
-                    cx,
                 )
                 .style(style.clone())
                 .selectable(true)

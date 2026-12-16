@@ -6,7 +6,7 @@ mod shell;
 mod state;
 mod theme;
 
-use gpui::{AppContext, Application};
+use gpui::AppContext;
 use seton_core::{
     Acquired, AppPaths, Core, CoreOptions, IpcRequest, SendOutcome, acquire_instance,
 };
@@ -84,7 +84,7 @@ fn main() {
         });
     let shutdown_core = core.clone();
 
-    let app = Application::new();
+    let app = gpui_platform::application();
     app.on_reopen(|cx| {
         AppState::show_main(cx);
     });
@@ -98,7 +98,7 @@ fn main() {
         spawn_core_event_pump(event_rx, workspace, cx);
         spawn_ipc_pump(ipc_rx, cx);
 
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _window_id| {
             AppState::on_window_closed(cx);
         })
         .detach();
