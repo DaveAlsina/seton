@@ -1,4 +1,4 @@
-use gpui::{App, KeyBinding, actions};
+use gpui::{Action, App, KeyBinding, actions};
 
 actions!(
     seton,
@@ -19,6 +19,7 @@ actions!(
         CalendarPrevMonth,
         CalendarNextMonth,
         CalendarToday,
+        CalendarOpenDay,
         ToggleSettings,
         ToggleSidebar,
         TogglePreview,
@@ -26,8 +27,9 @@ actions!(
         AcceptSuggestion,
         NextSuggestion,
         PrevSuggestion,
-        SearchNext,
-        SearchPrev,
+        RailNext,
+        RailPrev,
+        SearchEscape,
         PasteImage,
         AttachImage,
         ClearSelection,
@@ -35,6 +37,13 @@ actions!(
         RefreshAllUrlTitles,
     ]
 );
+
+/// Opens the rail row bound to `digit` (`1`–`9` are rows 1–9, `0` is row 10).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = seton, no_json)]
+pub struct OpenRailSlot {
+    pub digit: u8,
+}
 
 /// Default keybindings.
 ///
@@ -47,6 +56,14 @@ actions!(
 /// the tie. Handlers that don't apply call `cx.propagate()` to fall through to
 /// the input's default behaviour.
 pub fn bind_default_keys(cx: &mut App) {
+    // Quick-open the first ten rail rows: secondary-1 … secondary-9, secondary-0.
+    cx.bind_keys((0..=9u8).flat_map(|digit| {
+        let keys = format!("secondary-{digit}");
+        [
+            KeyBinding::new(&keys, OpenRailSlot { digit }, Some("Workspace")),
+            KeyBinding::new(&keys, OpenRailSlot { digit }, Some("Workspace > Input")),
+        ]
+    }));
     cx.bind_keys([
         // Global (anywhere inside the window).
         KeyBinding::new("secondary-enter", SaveNote, Some("Workspace")),
@@ -82,10 +99,13 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("pageup", CalendarPrevMonth, Some("Calendar")),
         KeyBinding::new("pagedown", CalendarNextMonth, Some("Calendar")),
         KeyBinding::new("t", CalendarToday, Some("Calendar")),
+        KeyBinding::new("enter", CalendarOpenDay, Some("Calendar")),
         // Search field.
-        KeyBinding::new("down", SearchNext, Some("Search > Input")),
-        KeyBinding::new("up", SearchPrev, Some("Search > Input")),
-        KeyBinding::new("escape", FocusEditor, Some("Search")),
+        // Search field: ↑/↓ walk whichever list the rail shows; Esc clears
+        // the query first, then returns to writing.
+        KeyBinding::new("down", RailNext, Some("Search > Input")),
+        KeyBinding::new("up", RailPrev, Some("Search > Input")),
+        KeyBinding::new("escape", SearchEscape, Some("Search > Input")),
         // Tag / URL composer.
         KeyBinding::new("tab", AcceptSuggestion, Some("ContextInput > Input")),
         KeyBinding::new("shift-tab", PrevSuggestion, Some("ContextInput > Input")),

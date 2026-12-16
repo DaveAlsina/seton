@@ -5,7 +5,8 @@ use gpui::{Context, EventEmitter, Task};
 use seton_core::logic::format::upsert_history_item;
 use seton_core::{
     DEFAULT_RECENT_LIMIT, EditableTextContext, KnownTextContext, NoteDetail, NoteSearchResult,
-    RecentNote, TextContextRelationship, UrlLabelLookup, WorkspaceBootstrap, local_date_of,
+    RailSource, RecentNote, TextContextRelationship, UrlLabelLookup, WorkspaceBootstrap,
+    local_date_of, move_index,
 };
 
 use crate::bridge::CoreHandle;
@@ -25,7 +26,8 @@ pub struct Library {
     recent: Vec<RecentNote>,
     query: String,
     search_results: Vec<NoteSearchResult>,
-    active_search_index: usize,
+    /// Keyboard cursor into the active rail list (see [`Library::rail_source`]).
+    rail_cursor: Option<usize>,
     active_filter_labels: Vec<String>,
     filtered_notes: Vec<RecentNote>,
     filter_loading: bool,
@@ -61,7 +63,7 @@ impl Library {
             recent: Vec::new(),
             query: String::new(),
             search_results: Vec::new(),
-            active_search_index: 0,
+            rail_cursor: None,
             active_filter_labels: Vec::new(),
             filtered_notes: Vec::new(),
             filter_loading: false,
@@ -96,8 +98,56 @@ impl Library {
         &self.search_results
     }
 
-    pub fn active_search_index(&self) -> usize {
-        self.active_search_index
+    /// Which list the notes rail shows: `Search > Day > Tag > Recent`.
+    pub fn rail_source(&self) -> RailSource {
+        RailSource::resolve(
+            &self.query,
+            self.day_filter.is_some(),
+            !self.active_filter_labels.is_empty(),
+        )
+    }
+
+    /// Note ids of the active rail list, in display order. The sidebar and the
+    /// `Ctrl+1..0` quick-open both resolve against this exact list.
+    pub fn rail_note_ids(&self) -> Vec<&str> {
+        fn ids(notes: &[RecentNote]) -> Vec<&str> {
+            notes.iter().map(|n| n.id.as_str()).collect()
+        }
+        match self.rail_source() {
+            RailSource::Search => self.search_results.iter().map(|r| r.id.as_str()).collect(),
+            RailSource::Day => ids(&self.day_notes),
+            RailSource::Tag => ids(&self.filtered_notes),
+            RailSource::Recent => ids(&self.recent),
+        }
+    }
+
+    /// Row the keyboard cursor sits on, clamped to the current list. A search
+    /// with results highlights its first hit until the cursor moves.
+    pub fn rail_highlight(&self) -> Option<usize> {
+        let len = self.rail_note_ids().len();
+        move_index(self.rail_cursor, 0, len)
+            .or_else(|| (self.rail_source() == RailSource::Search && len > 0).then_some(0))
+    }
+
+    pub fn rail_highlight_note_id(&self) -> Option<String> {
+        let ix = self.rail_highlight()?;
+        self.rail_note_ids().get(ix).map(|id| id.to_string())
+    }
+
+    /// Moves the rail cursor by `delta` (wrapping); returns the new row.
+    pub fn move_rail_cursor(&mut self, delta: isize, cx: &mut Context<Self>) -> Option<usize> {
+        let len = self.rail_note_ids().len();
+        let from = self.rail_cursor.or(self.rail_highlight());
+        self.rail_cursor = move_index(from, delta, len);
+        cx.notify();
+        self.rail_cursor
+    }
+
+    pub fn set_rail_cursor(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if self.rail_cursor != index {
+            self.rail_cursor = index;
+            cx.notify();
+        }
     }
 
     pub fn active_filter_labels(&self) -> &[String] {
@@ -184,17 +234,17 @@ impl Library {
         if self.day_notes.len() < before {
             self.day_total = self.day_total.saturating_sub(1);
         }
-        if self.active_search_index >= self.search_results.len() {
-            self.active_search_index = self.search_results.len().saturating_sub(1);
-        }
+        self.rail_cursor = move_index(self.rail_cursor, 0, self.rail_note_ids().len());
         self.refresh_metadata(cx);
         cx.emit(LibraryEvent::ResultsChanged);
         cx.notify();
     }
 
     pub fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.query.trim() != query.trim() {
+            self.rail_cursor = None;
+        }
         self.query = query.clone();
-        self.active_search_index = 0;
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
 
@@ -216,7 +266,7 @@ impl Library {
                 match result {
                     Ok(hits) => {
                         lib.search_results = hits;
-                        lib.active_search_index = 0;
+                        lib.rail_cursor = None;
                         cx.emit(LibraryEvent::ResultsChanged);
                     }
                     Err(err) => cx.emit(LibraryEvent::Error(err.to_string())),
@@ -227,24 +277,10 @@ impl Library {
         cx.notify();
     }
 
-    pub fn move_search_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let len = self.search_results.len();
-        if len == 0 {
-            self.active_search_index = 0;
-            return;
-        }
-        let next = (self.active_search_index as isize + delta).rem_euclid(len as isize) as usize;
-        self.active_search_index = next;
-        cx.notify();
-    }
-
-    pub fn active_search_note_id(&self) -> Option<&str> {
-        self.search_results
-            .get(self.active_search_index)
-            .map(|r| r.id.as_str())
-    }
-
     pub fn set_filter(&mut self, labels: Vec<String>, cx: &mut Context<Self>) {
+        if self.active_filter_labels != labels {
+            self.rail_cursor = None;
+        }
         self.active_filter_labels = labels.clone();
         self.filter_generation = self.filter_generation.wrapping_add(1);
         let generation = self.filter_generation;
@@ -286,6 +322,9 @@ impl Library {
 
     /// Filters the rail to notes created on `day` (local time); `None` clears.
     pub fn set_day_filter(&mut self, day: Option<NaiveDate>, cx: &mut Context<Self>) {
+        if self.day_filter != day {
+            self.rail_cursor = None;
+        }
         self.day_filter = day;
         self.day_generation = self.day_generation.wrapping_add(1);
         let generation = self.day_generation;

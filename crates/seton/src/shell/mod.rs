@@ -23,18 +23,19 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Context, Entity, FocusHandle, Focusable,
-    Image, ImageFormat, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, ease_out_quint, px,
+    Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, ease_out_quint, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 
 use crate::actions::{
     AcceptSuggestion, AttachImage, CalendarNextDay, CalendarNextMonth, CalendarNextWeek,
-    CalendarPrevDay, CalendarPrevMonth, CalendarPrevWeek, CalendarToday, ClearSelection,
-    CloseOverlay, DeleteNote, ExportSelection, FocusContextInput, FocusEditor, FocusSearch,
-    NewNote, NextSuggestion, PasteImage, PrevSuggestion, RefreshAllUrlTitles,
-    RefreshFailedUrlTitles, SaveNote, SearchNext, SearchPrev, ToggleCalendar, ToggleGraph,
-    TogglePreview, ToggleSettings, ToggleSidebar,
+    CalendarOpenDay, CalendarPrevDay, CalendarPrevMonth, CalendarPrevWeek, CalendarToday,
+    ClearSelection, CloseOverlay, DeleteNote, ExportSelection, FocusContextInput, FocusEditor,
+    FocusSearch, NewNote, NextSuggestion, OpenRailSlot, PasteImage, PrevSuggestion, RailNext,
+    RailPrev, RefreshAllUrlTitles, RefreshFailedUrlTitles, SaveNote, SearchEscape, ToggleCalendar,
+    ToggleGraph, TogglePreview, ToggleSettings, ToggleSidebar,
 };
 use crate::state::draft::DraftEvent;
 use crate::state::workspace::{ActivePane, Workspace};
@@ -42,6 +43,15 @@ use crate::theme::SetonTheme;
 
 /// Window width (px) below which the notes rail collapses into an overlay.
 const RAIL_BREAKPOINT: f32 = 900.0;
+
+/// How long the primary modifier must be held alone before the rail shows its
+/// `1`–`0` quick-open badges, so fast chords (`Ctrl+K`, `Ctrl+N`) never flash them.
+const SLOT_HINT_DELAY: Duration = Duration::from_millis(220);
+
+/// True when only the platform's primary modifier (Ctrl, or ⌘ on macOS) is down.
+fn primary_modifier_alone(m: &Modifiers) -> bool {
+    m.secondary() && m.number_of_modifiers() == 1
+}
 
 pub struct SetonShell {
     workspace: Entity<Workspace>,
@@ -72,6 +82,11 @@ pub struct SetonShell {
     math_cache: HashMap<(String, u32), Result<Arc<Image>, String>>,
     /// Pan/zoom and node positions of the concept map.
     map: map::MapView,
+    /// Scroll position of the notes rail, driven by the keyboard cursor.
+    rail_scroll: ScrollHandle,
+    /// Quick-open badges are visible on the first ten rail rows.
+    slot_hints: bool,
+    slot_hints_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -115,6 +130,11 @@ impl SetonShell {
             cx.observe_window_appearance(window, |_, window, cx| {
                 SetonTheme::install(window, cx);
                 cx.notify();
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.hide_slot_hints(cx);
+                }
             }),
         ];
 
@@ -199,11 +219,7 @@ impl SetonShell {
                             .update(cx, |lib, cx| lib.set_query(query, cx));
                     }
                     InputEvent::PressEnter { .. } => {
-                        let id = this
-                            .library(cx)
-                            .read(cx)
-                            .active_search_note_id()
-                            .map(str::to_string);
+                        let id = this.library(cx).read(cx).rail_highlight_note_id();
                         if let Some(id) = id {
                             this.open_note(id, window, cx);
                         }
@@ -250,6 +266,9 @@ impl SetonShell {
             pasted_images: HashMap::new(),
             math_cache: HashMap::new(),
             map: map::MapView::default(),
+            rail_scroll: ScrollHandle::new(),
+            slot_hints: false,
+            slot_hints_task: None,
             _subscriptions: subs,
         };
         shell.editor_input.update(cx, |i, cx| i.focus(window, cx));
@@ -365,6 +384,94 @@ impl SetonShell {
         self.draft(cx).update(cx, |d, cx| d.open(id, cx));
         // Keep keyboard focus in the window (not the list) while it loads.
         window.focus(&self.focus_handle);
+    }
+
+    // ── rail keyboard: quick-open slots, cursor, hold-to-reveal badges ──
+
+    fn on_open_rail_slot(
+        &mut self,
+        action: &OpenRailSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hide_slot_hints(cx);
+        let library = self.library(cx);
+        let (id, index) = {
+            let lib = library.read(cx);
+            let ids = lib.rail_note_ids();
+            let Some(id) = seton_core::resolve_slot(&ids, action.digit) else {
+                return;
+            };
+            (id.to_string(), seton_core::slot_index(action.digit))
+        };
+        // Arrow keys in the search field continue from the opened row.
+        library.update(cx, |l, cx| l.set_rail_cursor(index, cx));
+        self.settings_open = false;
+        self.renaming = None;
+        self.open_note(id, window, cx);
+        cx.notify();
+    }
+
+    fn move_rail_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let index = self
+            .library(cx)
+            .update(cx, |l, cx| l.move_rail_cursor(delta, cx));
+        if let Some(ix) = index {
+            self.rail_scroll.scroll_to_item(ix);
+        }
+    }
+
+    fn on_rail_next(&mut self, _: &RailNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_rail_cursor(1, cx);
+    }
+
+    fn on_rail_prev(&mut self, _: &RailPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_rail_cursor(-1, cx);
+    }
+
+    /// Esc in the search field: clear a typed query first, then go write.
+    fn on_search_escape(&mut self, _: &SearchEscape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_input.read(cx).value().is_empty() {
+            self.focus_editor(window, cx);
+        } else {
+            self.search_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            self.library(cx)
+                .update(cx, |l, cx| l.set_query(String::new(), cx));
+        }
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !primary_modifier_alone(&event.modifiers) {
+            self.hide_slot_hints(cx);
+        } else if !self.slot_hints && self.slot_hints_task.is_none() {
+            self.slot_hints_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SLOT_HINT_DELAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.slot_hints_task = None;
+                    this.slot_hints = true;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    /// Any key press (a chord in progress) dismisses the badges at once.
+    fn on_any_key_down(&mut self, _: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.hide_slot_hints(cx);
+    }
+
+    fn hide_slot_hints(&mut self, cx: &mut Context<Self>) {
+        self.slot_hints_task = None;
+        if self.slot_hints {
+            self.slot_hints = false;
+            cx.notify();
+        }
     }
 
     fn arm_or_delete(&mut self, id: String, cx: &mut Context<Self>) {
@@ -623,6 +730,32 @@ impl SetonShell {
         self.calendar(cx).update(cx, |c, cx| c.jump_to_today(cx));
     }
 
+    /// Enter on the calendar: pick the day under the cursor; on the day that
+    /// is already picked, step into its notes (rail search field, ↑/↓, ↵).
+    fn on_calendar_open_day(
+        &mut self,
+        _: &CalendarOpenDay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let calendar = self.calendar(cx);
+        let (cursor, selected) = {
+            let c = calendar.read(cx);
+            (c.cursor(), c.selected())
+        };
+        if selected != Some(cursor) {
+            calendar.update(cx, |c, cx| c.select(Some(cursor), cx));
+            self.reveal_rail_for_day(window, cx);
+            return;
+        }
+        self.show_rail(window);
+        self.library(cx)
+            .update(cx, |l, cx| l.set_rail_cursor(Some(0), cx));
+        self.rail_scroll.scroll_to_item(0);
+        self.search_input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+    }
+
     fn on_toggle_settings(
         &mut self,
         _: &ToggleSettings,
@@ -695,6 +828,11 @@ impl SetonShell {
             ActivePane::Graph | ActivePane::Calendar
         ) {
             self.focus_editor(window, cx);
+        } else if self.library(cx).read(cx).day_filter().is_some() {
+            // Unwind rail narrowing: the day first, then the tag filter.
+            self.calendar(cx).update(cx, |c, cx| c.select(None, cx));
+        } else if !self.library(cx).read(cx).active_filter_labels().is_empty() {
+            self.graph(cx).update(cx, |g, cx| g.clear_filter(cx));
         } else {
             cx.propagate();
         }
@@ -739,16 +877,6 @@ impl SetonShell {
         let len = self.suggestion_belt(cx).len();
         self.draft(cx)
             .update(cx, |d, cx| d.prev_suggestion(len, cx));
-    }
-
-    fn on_search_next(&mut self, _: &SearchNext, _: &mut Window, cx: &mut Context<Self>) {
-        self.library(cx)
-            .update(cx, |l, cx| l.move_search_selection(1, cx));
-    }
-
-    fn on_search_prev(&mut self, _: &SearchPrev, _: &mut Window, cx: &mut Context<Self>) {
-        self.library(cx)
-            .update(cx, |l, cx| l.move_search_selection(-1, cx));
     }
 
     fn on_export(&mut self, _: &ExportSelection, _: &mut Window, cx: &mut Context<Self>) {
@@ -845,6 +973,13 @@ impl Render for SetonShell {
             .on_action(cx.listener(Self::on_calendar_prev_month))
             .on_action(cx.listener(Self::on_calendar_next_month))
             .on_action(cx.listener(Self::on_calendar_today))
+            .on_action(cx.listener(Self::on_calendar_open_day))
+            .on_action(cx.listener(Self::on_open_rail_slot))
+            .on_action(cx.listener(Self::on_rail_next))
+            .on_action(cx.listener(Self::on_rail_prev))
+            .on_action(cx.listener(Self::on_search_escape))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .capture_key_down(cx.listener(Self::on_any_key_down))
             .on_action(cx.listener(Self::on_toggle_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_preview))
@@ -854,8 +989,6 @@ impl Render for SetonShell {
             .on_action(cx.listener(Self::on_accept_suggestion))
             .on_action(cx.listener(Self::on_next_suggestion))
             .on_action(cx.listener(Self::on_prev_suggestion))
-            .on_action(cx.listener(Self::on_search_next))
-            .on_action(cx.listener(Self::on_search_prev))
             .on_action(cx.listener(Self::on_export))
             .on_action(cx.listener(Self::on_clear_selection))
             .on_action(cx.listener(Self::on_refresh_failed))

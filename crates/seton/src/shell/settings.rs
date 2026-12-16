@@ -154,29 +154,63 @@ impl SetonShell {
             )
             .children(tag_rows);
 
-        let keys: &[(&str, String)] = &[
-            ("Save note", shortcut("Enter")),
-            ("New note", shortcut("N")),
-            ("Write / Read (Markdown)", shortcut("E")),
-            ("Search", shortcut("K")),
-            ("Add tag or link", shortcut("T")),
-            ("Attach image", shortcut("Shift+I")),
-            ("Concept map", shortcut("G")),
-            ("Calendar", shortcut("D")),
-            ("Show / hide notes", shortcut("B")),
-            ("Export selected", shortcut("Shift+E")),
-            ("Settings", shortcut(",")),
+        let groups: [(&str, Vec<(&str, String)>); 3] = [
+            (
+                "Writing",
+                vec![
+                    ("Save note", shortcut("Enter")),
+                    ("New note", shortcut("N")),
+                    ("Write / Read (Markdown)", shortcut("E")),
+                    ("Add tag or link", shortcut("T")),
+                    ("Attach image", shortcut("Shift+I")),
+                    ("Export selected", shortcut("Shift+E")),
+                ],
+            ),
+            (
+                "Notes rail",
+                vec![
+                    ("Open note 1–10 (hold to see)", shortcut("1…0")),
+                    ("Search", shortcut("K")),
+                    ("Move through the list", "↑ ↓".into()),
+                    ("Open highlighted note", "↵".into()),
+                    ("Clear search, then back", "Esc".into()),
+                    ("Clear day or tag filter", "Esc".into()),
+                    ("Show / hide notes", shortcut("B")),
+                ],
+            ),
+            (
+                "Views",
+                vec![
+                    ("Concept map", shortcut("G")),
+                    ("Calendar", shortcut("D")),
+                    ("Calendar: move by day / week", "← → ↑ ↓".into()),
+                    ("Calendar: month", "PgUp PgDn".into()),
+                    ("Calendar: today", "T".into()),
+                    ("Calendar: pick day, then its notes", "↵".into()),
+                    ("Settings", shortcut(",")),
+                ],
+            ),
         ];
-        let shortcuts = section("Shortcuts").children(keys.iter().map(|(what, key)| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(t.small_size)
-                .text_color(t.ink_soft)
-                .child(*what)
-                .child(kbd(&t, key.clone()))
-        }));
+        let shortcuts = section("Shortcuts")
+            .gap(px(16.0))
+            .children(groups.into_iter().map(|(group, keys)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(meta(&t).text_color(t.faint).child(group))
+                    .children(keys.into_iter().map(|(what, key)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .text_size(t.small_size)
+                            .text_color(t.ink_soft)
+                            .child(what)
+                            .child(kbd(&t, key))
+                    }))
+            }));
 
         let vault_section = section("Vault").child(meta(&t).text_color(t.ink_soft).child(vault));
 

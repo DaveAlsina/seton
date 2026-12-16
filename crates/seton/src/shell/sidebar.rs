@@ -1,19 +1,21 @@
 //! The index rail: wordmark, search, the note list and the selection bar.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, HighlightStyle, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div, px,
+    Animation, AnimationExt, AnyElement, Context, Div, HighlightStyle, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
+    Window, div, ease_out_quint, px,
 };
 use gpui_component::input::Input;
-use seton_core::HighlightedText;
 use seton_core::logic::format::format_history_timestamp;
+use seton_core::{HighlightedText, RailSource, RecentNote, slot_label};
 
 use super::SetonShell;
 use super::calendar::day_caption;
-use super::widgets::{check_box, eyebrow, ghost_button, kbd, meta, shortcut};
+use super::widgets::{check_box, eyebrow, ghost_button, kbd, meta, mod_key, shortcut};
 use crate::actions::{ToggleCalendar, ToggleGraph, ToggleSettings};
 use crate::state::workspace::ActivePane;
 use crate::theme::SetonTheme;
@@ -25,6 +27,61 @@ struct Row {
     preview: HighlightedText,
     date: String,
     tags: Vec<HighlightedText>,
+}
+
+/// Rows for a plain note list; `by_created` dates rows by creation so they agree
+/// with the selected calendar day, otherwise by last edit.
+fn note_rows(notes: &[RecentNote], by_created: bool) -> Vec<Row> {
+    notes
+        .iter()
+        .map(|n| Row {
+            id: n.id.clone(),
+            preview: HighlightedText::plain(n.preview.clone()),
+            date: format_history_timestamp(if by_created {
+                &n.created_at
+            } else {
+                &n.updated_at
+            }),
+            tags: n
+                .text_context_labels
+                .iter()
+                .map(HighlightedText::plain)
+                .collect(),
+        })
+        .collect()
+}
+
+/// Quick-open keycap shown on the first ten rows while the primary modifier
+/// is held: a small mono digit with a heavier bottom edge, like a real key.
+fn slot_badge(t: &SetonTheme, label: char, ix: usize, is_active: bool) -> impl IntoElement {
+    let (fg, edge, fill) = if is_active {
+        (t.accent, t.accent, t.raised)
+    } else {
+        (t.ink_soft, t.rule, t.raised)
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .mt(px(-1.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_b_2()
+        .border_color(edge)
+        .bg(fill)
+        .font_family(t.mono_font.clone())
+        .text_size(px(10.0))
+        .line_height(px(12.0))
+        .text_color(fg)
+        .child(label.to_string())
+        .with_animation(
+            SharedString::from(format!("slot-badge-{ix}")),
+            Animation::new(Duration::from_millis(90 + 12 * ix as u64))
+                .with_easing(ease_out_quint()),
+            |el, delta| el.opacity(delta).mt(px(-1.0 + 2.0 * (1.0 - delta))),
+        )
 }
 
 fn highlighted(t: &SetonTheme, text: &HighlightedText) -> StyledText {
@@ -58,10 +115,13 @@ impl SetonShell {
         let query = library.query().trim().to_string();
         let filter = library.active_filter_labels().to_vec();
         let day = library.day_filter();
-        let searching = !query.is_empty();
+        let source = library.rail_source();
+        let searching = source == RailSource::Search;
 
-        let rows: Vec<Row> = if searching {
-            library
+        // Same source and order as `Library::rail_note_ids`, so the badges
+        // and `Ctrl+1..0` always point at the row they sit on.
+        let rows: Vec<Row> = match source {
+            RailSource::Search => library
                 .search_results()
                 .iter()
                 .map(|hit| Row {
@@ -77,46 +137,14 @@ impl SetonShell {
                         hit.matched_tags.iter().map(|m| m.text.clone()).collect()
                     },
                 })
-                .collect()
-        } else if day.is_some() {
-            // Day view: show when each note was written, so the rail's dates
-            // agree with the selected calendar day.
-            library
-                .day_notes()
-                .iter()
-                .map(|n| Row {
-                    id: n.id.clone(),
-                    preview: HighlightedText::plain(n.preview.clone()),
-                    date: format_history_timestamp(&n.created_at),
-                    tags: n
-                        .text_context_labels
-                        .iter()
-                        .map(HighlightedText::plain)
-                        .collect(),
-                })
-                .collect()
-        } else {
-            let source = if filter.is_empty() {
-                library.recent()
-            } else {
-                library.filtered_notes()
-            };
-            source
-                .iter()
-                .map(|n| Row {
-                    id: n.id.clone(),
-                    preview: HighlightedText::plain(n.preview.clone()),
-                    date: format_history_timestamp(&n.updated_at),
-                    tags: n
-                        .text_context_labels
-                        .iter()
-                        .map(HighlightedText::plain)
-                        .collect(),
-                })
-                .collect()
+                .collect(),
+            RailSource::Day => note_rows(library.day_notes(), true),
+            RailSource::Tag => note_rows(library.filtered_notes(), false),
+            RailSource::Recent => note_rows(library.recent(), false),
         };
 
-        let keyboard_index = searching.then(|| library.active_search_index());
+        let keyboard_index = library.rail_highlight();
+        let slot_hints = self.slot_hints;
         let any_selected = !selection.is_empty();
         let selected_count = selection.selected_note_count();
         let selected: Vec<bool> = rows
@@ -127,8 +155,8 @@ impl SetonShell {
 
         // ── list caption ────────────────────────────────────────────────
         let caption: AnyElement =
-            if searching {
-                eyebrow(
+            match (source, day) {
+                (RailSource::Search, _) => eyebrow(
                     &t,
                     match rows.len() {
                         0 => format!("Nothing matches “{query}”"),
@@ -136,39 +164,39 @@ impl SetonShell {
                         n => format!("{n} matches"),
                     },
                 )
-                .into_any_element()
-            } else if let Some(day) = day {
-                let day_loading = library.is_day_loading();
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .items_center()
-                            .child(meta(&t).text_color(t.accent).child(day_caption(
-                                day,
-                                rows.len(),
-                                library.day_total(),
-                            )))
-                            .when(day_loading, |el| el.child(eyebrow(&t, "…")))
-                            .when(!day_loading && rows.is_empty(), |el| {
-                                el.child(eyebrow(&t, "· nothing"))
-                            }),
-                    )
-                    .child(
-                        ghost_button(&t, "clear-day", "Clear")
-                            .text_size(t.meta_size)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.calendar(cx).update(cx, |c, cx| c.select(None, cx));
-                            })),
-                    )
-                    .into_any_element()
-            } else if !filter.is_empty() {
-                div()
+                .into_any_element(),
+                (RailSource::Day, Some(day)) => {
+                    let day_loading = library.is_day_loading();
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .items_center()
+                                .child(meta(&t).text_color(t.accent).child(day_caption(
+                                    day,
+                                    rows.len(),
+                                    library.day_total(),
+                                )))
+                                .when(day_loading, |el| el.child(eyebrow(&t, "…")))
+                                .when(!day_loading && rows.is_empty(), |el| {
+                                    el.child(eyebrow(&t, "· nothing"))
+                                }),
+                        )
+                        .child(
+                            ghost_button(&t, "clear-day", "Clear")
+                                .text_size(t.meta_size)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.calendar(cx).update(cx, |c, cx| c.select(None, cx));
+                                })),
+                        )
+                        .into_any_element()
+                }
+                (RailSource::Tag, _) => div()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -192,22 +220,22 @@ impl SetonShell {
                                 this.graph(cx).update(cx, |g, cx| g.clear_filter(cx));
                             })),
                     )
-                    .into_any_element()
-            } else {
-                eyebrow(
+                    .into_any_element(),
+                _ => eyebrow(
                     &t,
                     if rows.is_empty() {
-                        "No notes yet".to_string()
+                        "No notes yet"
                     } else {
-                        "Recent".to_string()
+                        "Recent"
                     },
                 )
-                .into_any_element()
+                .into_any_element(),
             };
 
         // ── rows ────────────────────────────────────────────────────────
         let mut list = div()
             .id("note-list")
+            .track_scroll(&self.rail_scroll)
             .flex()
             .flex_col()
             .flex_1()
@@ -222,9 +250,12 @@ impl SetonShell {
             let is_keyboard = keyboard_index == Some(ix);
             let is_selected = selected[ix];
             let armed = self.pending_delete.as_deref() == Some(row.id.as_str());
+            let slot = slot_hints.then(|| slot_label(ix)).flatten();
             list = list.child(self.render_row(
                 &t,
                 row,
+                ix,
+                slot,
                 is_active,
                 is_keyboard,
                 is_selected,
@@ -246,7 +277,25 @@ impl SetonShell {
         }
 
         // ── footer ──────────────────────────────────────────────────────
-        let footer = if any_selected {
+        let footer = if slot_hints && !selected.is_empty() && !any_selected {
+            // Holding the modifier: say what the badges do.
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(14.0))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(t.hairline)
+                .child(
+                    div()
+                        .py(px(4.0))
+                        .text_size(t.small_size)
+                        .text_color(t.fg)
+                        .child("Open note"),
+                )
+                .child(kbd(&t, format!("{} 1 … 0", mod_key())).text_color(t.accent))
+        } else if any_selected {
             div()
                 .flex()
                 .items_center()
@@ -380,11 +429,23 @@ impl SetonShell {
             .child(footer)
     }
 
+    /// Fixed-width leading column shared by the checkbox and the keycap.
+    fn slot_column(&self, id: &str) -> gpui::Stateful<Div> {
+        div()
+            .id(SharedString::from(format!("sel-{id}")))
+            .flex()
+            .flex_none()
+            .justify_center()
+            .w(px(16.0))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_row(
         &self,
         t: &SetonTheme,
         row: Row,
+        ix: usize,
+        slot: Option<char>,
         is_active: bool,
         is_keyboard: bool,
         is_selected: bool,
@@ -461,10 +522,15 @@ impl SetonShell {
                         .bg(t.accent),
                 )
             })
-            // Selection box.
-            .child(
-                div()
-                    .id(SharedString::from(format!("sel-{}", row.id)))
+            // Selection box; the quick-open keycap takes its place while
+            // the modifier is held, so nothing shifts.
+            .child(match slot {
+                Some(label) => self
+                    .slot_column(&row.id)
+                    .child(slot_badge(t, label, ix, is_active))
+                    .into_any_element(),
+                None => self
+                    .slot_column(&row.id)
                     .pt(px(2.0))
                     .when(!(is_selected || any_selected), |el| {
                         el.opacity(0.0)
@@ -475,8 +541,9 @@ impl SetonShell {
                         this.selection(cx)
                             .update(cx, |s, cx| s.toggle_note(sel_id.clone(), cx));
                     }))
-                    .child(check_box(t, is_selected)),
-            )
+                    .child(check_box(t, is_selected))
+                    .into_any_element(),
+            })
             // Text.
             .child(
                 div()

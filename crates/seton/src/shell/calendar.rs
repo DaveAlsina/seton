@@ -225,6 +225,7 @@ impl SetonShell {
             .child("← → ↑ ↓  days")
             .child("PgUp PgDn  months")
             .child("T  today")
+            .child("↵  open day")
             .child("Esc  back");
 
         let page = div()
