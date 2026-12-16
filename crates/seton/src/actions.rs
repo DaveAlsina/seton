@@ -1,4 +1,6 @@
-use gpui::{Action, App, KeyBinding, actions};
+use std::rc::Rc;
+
+use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, actions};
 
 actions!(
     seton,
@@ -58,126 +60,154 @@ pub struct OpenRailSlot {
 /// same depth; they are registered after `gpui_component::init`, so they win
 /// the tie. Handlers that don't apply call `cx.propagate()` to fall through to
 /// the input's default behaviour.
+fn bind<A: Action>(keystrokes: &str, action: A, context: Option<&str>, cx: &App) -> KeyBinding {
+    let predicate = context.map(|ctx| Rc::new(KeyBindingContextPredicate::parse(ctx).unwrap()));
+    KeyBinding::load(keystrokes, Box::new(action), predicate, false, None, cx).unwrap()
+}
+
 pub fn bind_default_keys(cx: &mut App) {
     // Quick-open the first ten rail rows: secondary-1 … secondary-9, secondary-0.
-    const RAIL_KEYS: [(u8, &str); 10] = [
-        (0, "secondary-0"),
-        (1, "secondary-1"),
-        (2, "secondary-2"),
-        (3, "secondary-3"),
-        (4, "secondary-4"),
-        (5, "secondary-5"),
-        (6, "secondary-6"),
-        (7, "secondary-7"),
-        (8, "secondary-8"),
-        (9, "secondary-9"),
-    ];
-    cx.bind_keys(RAIL_KEYS.into_iter().flat_map(|(digit, keys)| {
-        [
-            KeyBinding::new(keys, OpenRailSlot { digit }, Some("Workspace")),
-            KeyBinding::new(keys, OpenRailSlot { digit }, Some("Workspace > Input")),
-        ]
-    }));
-    cx.bind_keys([
+    let rail_bindings: Vec<KeyBinding> = (0..=9u8)
+        .flat_map(|digit| {
+            let keys = format!("secondary-{digit}");
+            [
+                bind(&keys, OpenRailSlot { digit }, Some("Workspace"), cx),
+                bind(&keys, OpenRailSlot { digit }, Some("Workspace > Input"), cx),
+            ]
+        })
+        .collect();
+    cx.bind_keys(rail_bindings);
+
+    let bindings = [
         // Global (anywhere inside the window).
-        KeyBinding::new("secondary-enter", SaveNote, Some("Workspace")),
-        KeyBinding::new("secondary-enter", SaveNote, Some("Workspace > Input")),
-        KeyBinding::new("secondary-n", NewNote, Some("Workspace")),
-        KeyBinding::new("secondary-k", FocusSearch, Some("Workspace")),
-        KeyBinding::new("secondary-k", FocusSearch, Some("Workspace > Input")),
-        KeyBinding::new("secondary-t", FocusContextInput, Some("Workspace")),
-        KeyBinding::new("secondary-g", ToggleGraph, Some("Workspace")),
-        KeyBinding::new("secondary-d", ToggleCalendar, Some("Workspace")),
-        KeyBinding::new("secondary-,", ToggleSettings, Some("Workspace")),
-        KeyBinding::new("secondary-\\", ToggleSidebar, Some("Workspace")),
-        KeyBinding::new("secondary-b", ToggleSidebar, Some("Workspace")),
-        KeyBinding::new("secondary-e", TogglePreview, Some("Workspace")),
-        KeyBinding::new("secondary-e", TogglePreview, Some("Workspace > Input")),
-        KeyBinding::new("secondary-b", ToggleSidebar, Some("Workspace > Input")),
-        KeyBinding::new("secondary-shift-e", ExportSelection, Some("Workspace")),
-        KeyBinding::new(
+        bind("secondary-enter", SaveNote, Some("Workspace"), cx),
+        bind("secondary-enter", SaveNote, Some("Workspace > Input"), cx),
+        bind("secondary-n", NewNote, Some("Workspace"), cx),
+        bind("secondary-k", FocusSearch, Some("Workspace"), cx),
+        bind("secondary-k", FocusSearch, Some("Workspace > Input"), cx),
+        bind("secondary-t", FocusContextInput, Some("Workspace"), cx),
+        bind("secondary-g", ToggleGraph, Some("Workspace"), cx),
+        bind("secondary-d", ToggleCalendar, Some("Workspace"), cx),
+        bind("secondary-,", ToggleSettings, Some("Workspace"), cx),
+        bind("secondary-\\", ToggleSidebar, Some("Workspace"), cx),
+        bind("secondary-b", ToggleSidebar, Some("Workspace"), cx),
+        bind("secondary-e", TogglePreview, Some("Workspace"), cx),
+        bind("secondary-e", TogglePreview, Some("Workspace > Input"), cx),
+        bind("secondary-b", ToggleSidebar, Some("Workspace > Input"), cx),
+        bind("secondary-shift-e", ExportSelection, Some("Workspace"), cx),
+        bind(
             "secondary-shift-e",
             ExportSelection,
             Some("Workspace > Input"),
+            cx,
         ),
-        KeyBinding::new("secondary-shift-i", AttachImage, Some("Workspace")),
-        KeyBinding::new("escape", CloseOverlay, Some("Workspace")),
+        bind("secondary-shift-i", AttachImage, Some("Workspace"), cx),
+        bind("escape", CloseOverlay, Some("Workspace"), cx),
         // Editor: paste an image from the clipboard if there is one, else text.
-        KeyBinding::new("secondary-v", PasteImage, Some("Editor > Input")),
-        KeyBinding::new("secondary-v", PasteImage, Some("ContextInput > Input")),
+        bind("secondary-v", PasteImage, Some("Editor > Input"), cx),
+        bind("secondary-v", PasteImage, Some("ContextInput > Input"), cx),
         // Calendar month grid (focused while the calendar pane is open).
-        KeyBinding::new("left", CalendarPrevDay, Some("Calendar")),
-        KeyBinding::new("right", CalendarNextDay, Some("Calendar")),
-        KeyBinding::new("up", CalendarPrevWeek, Some("Calendar")),
-        KeyBinding::new("down", CalendarNextWeek, Some("Calendar")),
-        KeyBinding::new("pageup", CalendarPrevMonth, Some("Calendar")),
-        KeyBinding::new("pagedown", CalendarNextMonth, Some("Calendar")),
-        KeyBinding::new("t", CalendarToday, Some("Calendar")),
-        KeyBinding::new("enter", CalendarOpenDay, Some("Calendar")),
-        // Search field.
+        bind("left", CalendarPrevDay, Some("Calendar"), cx),
+        bind("right", CalendarNextDay, Some("Calendar"), cx),
+        bind("up", CalendarPrevWeek, Some("Calendar"), cx),
+        bind("down", CalendarNextWeek, Some("Calendar"), cx),
+        bind("pageup", CalendarPrevMonth, Some("Calendar"), cx),
+        bind("pagedown", CalendarNextMonth, Some("Calendar"), cx),
+        bind("t", CalendarToday, Some("Calendar"), cx),
+        bind("enter", CalendarOpenDay, Some("Calendar"), cx),
         // Search field: ↑/↓ walk whichever list the rail shows; Esc clears
         // the query first, then returns to writing.
-        KeyBinding::new("down", RailNext, Some("Search > Input")),
-        KeyBinding::new("up", RailPrev, Some("Search > Input")),
-        KeyBinding::new("escape", SearchEscape, Some("Search > Input")),
+        bind("down", RailNext, Some("Search > Input"), cx),
+        bind("up", RailPrev, Some("Search > Input"), cx),
+        bind("escape", SearchEscape, Some("Search > Input"), cx),
         // Tag / URL composer.
-        KeyBinding::new("tab", AcceptSuggestion, Some("ContextInput > Input")),
-        KeyBinding::new("shift-tab", PrevSuggestion, Some("ContextInput > Input")),
-        KeyBinding::new("down", NextSuggestion, Some("ContextInput > Input")),
-        KeyBinding::new("up", PrevSuggestion, Some("ContextInput > Input")),
-        KeyBinding::new("escape", FocusEditor, Some("ContextInput")),
+        bind("tab", AcceptSuggestion, Some("ContextInput > Input"), cx),
+        bind(
+            "shift-tab",
+            PrevSuggestion,
+            Some("ContextInput > Input"),
+            cx,
+        ),
+        bind("down", NextSuggestion, Some("ContextInput > Input"), cx),
+        bind("up", PrevSuggestion, Some("ContextInput > Input"), cx),
+        bind("escape", FocusEditor, Some("ContextInput"), cx),
         // Floating quick-capture overlay bar.
-        KeyBinding::new("secondary-enter", CaptureSave, Some("QuickCapture")),
-        KeyBinding::new("secondary-enter", CaptureSave, Some("QuickCapture > Input")),
-        KeyBinding::new("escape", CaptureDismiss, Some("QuickCapture")),
-        KeyBinding::new("escape", CaptureDismiss, Some("QuickCapture > Input")),
-        KeyBinding::new("secondary-t", FocusContextInput, Some("QuickCapture")),
-        KeyBinding::new(
+        bind("secondary-enter", CaptureSave, Some("QuickCapture"), cx),
+        bind(
+            "secondary-enter",
+            CaptureSave,
+            Some("QuickCapture > Input"),
+            cx,
+        ),
+        bind("escape", CaptureDismiss, Some("QuickCapture"), cx),
+        bind("escape", CaptureDismiss, Some("QuickCapture > Input"), cx),
+        bind(
+            "secondary-t",
+            FocusContextInput,
+            Some("QuickCapture"),
+            cx,
+        ),
+        bind(
             "secondary-t",
             FocusContextInput,
             Some("QuickCapture > Input"),
+            cx,
         ),
-        KeyBinding::new("secondary-p", CaptureToggleSticky, Some("QuickCapture")),
-        KeyBinding::new(
+        bind(
+            "secondary-p",
+            CaptureToggleSticky,
+            Some("QuickCapture"),
+            cx,
+        ),
+        bind(
             "secondary-p",
             CaptureToggleSticky,
             Some("QuickCapture > Input"),
+            cx,
         ),
-        KeyBinding::new("secondary-shift-i", AttachImage, Some("QuickCapture")),
-        KeyBinding::new(
+        bind("secondary-shift-i", AttachImage, Some("QuickCapture"), cx),
+        bind(
             "secondary-shift-i",
             AttachImage,
             Some("QuickCapture > Input"),
+            cx,
         ),
-        KeyBinding::new(
+        bind(
             "secondary-v",
             PasteImage,
             Some("QuickCapture > CaptureBody > Input"),
+            cx,
         ),
-        KeyBinding::new(
+        bind(
             "secondary-v",
             PasteImage,
             Some("QuickCapture > CaptureContextInput > Input"),
+            cx,
         ),
-        KeyBinding::new(
+        bind(
             "tab",
             AcceptSuggestion,
             Some("QuickCapture > CaptureContextInput > Input"),
+            cx,
         ),
-        KeyBinding::new(
+        bind(
             "shift-tab",
             PrevSuggestion,
             Some("QuickCapture > CaptureContextInput > Input"),
+            cx,
         ),
-        KeyBinding::new(
+        bind(
             "down",
             NextSuggestion,
             Some("QuickCapture > CaptureContextInput > Input"),
+            cx,
         ),
-        KeyBinding::new(
+        bind(
             "up",
             PrevSuggestion,
             Some("QuickCapture > CaptureContextInput > Input"),
+            cx,
         ),
-    ]);
+    ];
+    cx.bind_keys(bindings);
 }
