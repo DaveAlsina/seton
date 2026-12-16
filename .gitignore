@@ -1,7 +1,5 @@
-.tmp/
-.bun/
-worktrees/
-node_modules/
-dist/
-src-tauri/target/
-tsconfig.tsbuildinfo
+/target
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
