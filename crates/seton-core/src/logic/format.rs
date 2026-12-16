@@ -1,7 +1,8 @@
-use chrono::{DateTime, Local};
+use chrono::Local;
 
 use crate::domain::capture_context::CaptureContextKind;
 use crate::domain::note::{NoteDetail, RecentNote};
+use crate::logic::calendar::{format_day, local_date_of};
 
 pub fn preview_text(body: &str) -> String {
     let trimmed = body.trim();
@@ -15,17 +16,13 @@ pub fn preview_text(body: &str) -> String {
 
 /// Formats an RFC3339 timestamp as local `DD.MM.YYYY`, falling back to the raw string.
 pub fn format_history_timestamp(rfc3339: &str) -> String {
-    DateTime::parse_from_rfc3339(rfc3339)
-        .map(|dt| dt.with_timezone(&Local).format("%d.%m.%Y").to_string())
-        .unwrap_or_else(|_| rfc3339.to_string())
+    local_date_of(rfc3339, &Local)
+        .map(format_day)
+        .unwrap_or_else(|| rfc3339.to_string())
 }
 
 /// Upserts a saved note at the top of the recent history list, capping at `limit`.
-pub fn upsert_history_item(
-    history: &mut Vec<RecentNote>,
-    saved: &NoteDetail,
-    limit: usize,
-) {
+pub fn upsert_history_item(history: &mut Vec<RecentNote>, saved: &NoteDetail, limit: usize) {
     let text_context_labels: Vec<String> = saved
         .capture_contexts
         .iter()
@@ -38,6 +35,7 @@ pub fn upsert_history_item(
         id: saved.id.clone(),
         preview: preview_text(&saved.body),
         last_opened_at: saved.last_opened_at.clone(),
+        created_at: saved.created_at.clone(),
         updated_at: saved.updated_at.clone(),
         text_context_labels,
     };

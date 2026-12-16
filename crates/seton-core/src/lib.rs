@@ -9,12 +9,17 @@ pub mod url_titles;
 pub use db::repository::{NoteRepository, ProcessedUrlTitleJob, SaveNoteInput};
 pub use domain::capture_context::{CaptureContext, CaptureContextInput, CaptureContextKind};
 pub use domain::note::{
-    AnalysisStatus, EditableTextContext, HighlightedText, KnownTextContext, MatchedTag, NoteDetail,
-    NoteSearchResult, RecentNote, TextContextRelationship, TextContextSuggestionData,
-    UrlLabelLookup, WorkspaceBootstrap,
+    AnalysisStatus, DayCounts, DayNotes, EditableTextContext, HighlightedText, KnownTextContext,
+    MatchedTag, NoteDetail, NoteSearchResult, RecentNote, TextContextRelationship,
+    TextContextSuggestionData, UrlLabelLookup, WorkspaceBootstrap,
 };
 pub use error::{CoreError, CoreResult};
+pub use logic::calendar::{
+    DayStep, Density, GridDay, MonthGrid, YearMonth, build_month_grid, density, format_day,
+    format_month_title, grid_range, local_date_of, shift_month, step_day, today_in, weekday_labels,
+};
 pub use paths::{APP_IDENTIFIER, AppPaths, DATA_DIR_ENV_VAR};
 pub use service::{
-    Core, CoreEvent, DEFAULT_GRAPH_FILTER_LIMIT, DEFAULT_RECENT_LIMIT, DEFAULT_SEARCH_LIMIT,
+    Core, CoreEvent, DEFAULT_DAY_FILTER_LIMIT, DEFAULT_GRAPH_FILTER_LIMIT, DEFAULT_RECENT_LIMIT,
+    DEFAULT_SEARCH_LIMIT,
 };

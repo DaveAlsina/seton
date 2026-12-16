@@ -2,21 +2,24 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{Local, NaiveDate, Utc, Weekday};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::db::repository::{NoteRepository, SaveNoteInput};
 use crate::db::schema::connect;
 use crate::domain::note::{
-    EditableTextContext, NoteDetail, NoteSearchResult, RecentNote, TextContextSuggestionData,
-    UrlLabelLookup, WorkspaceBootstrap,
+    DayCounts, DayNotes, EditableTextContext, NoteDetail, NoteSearchResult, RecentNote,
+    TextContextSuggestionData, UrlLabelLookup, WorkspaceBootstrap,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::logic::calendar::{YearMonth, grid_range, today_in};
 use crate::paths::AppPaths;
 
 pub const DEFAULT_RECENT_LIMIT: i64 = 12;
 pub const DEFAULT_SEARCH_LIMIT: i64 = 24;
 pub const DEFAULT_GRAPH_FILTER_LIMIT: i64 = 48;
+pub const DEFAULT_DAY_FILTER_LIMIT: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreEvent {
@@ -184,6 +187,49 @@ impl Core {
         .await
     }
 
+    /// Returns today's calendar date in the system's local timezone.
+    pub fn today(&self) -> NaiveDate {
+        today_in(&Local, Utc::now())
+    }
+
+    /// Counts notes created on each local calendar day in `[from, to]`.
+    pub async fn note_counts_by_day(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> CoreResult<DayCounts> {
+        let repo = self.inner.repository.clone();
+        self.run_on_tokio(async move { repo.count_notes_by_day(from, to, &Local).await })
+            .await
+    }
+
+    /// Counts notes created on every day visible in the 6x7 calendar grid for
+    /// `month` (including leading/trailing days from adjacent months).
+    pub async fn note_counts_for_month(
+        &self,
+        month: YearMonth,
+        week_start: Weekday,
+    ) -> CoreResult<DayCounts> {
+        let (from, to) = grid_range(month, week_start).ok_or_else(|| {
+            CoreError::Invalid(format!(
+                "calendar grid range out of bounds for {:04}-{:02}",
+                month.year(),
+                month.month()
+            ))
+        })?;
+        self.note_counts_by_day(from, to).await
+    }
+
+    /// Lists notes created on local calendar day `date`, newest first.
+    pub async fn filter_notes_by_day(&self, date: NaiveDate) -> CoreResult<DayNotes> {
+        let repo = self.inner.repository.clone();
+        self.run_on_tokio(async move {
+            repo.list_notes_on_day(date, &Local, DEFAULT_DAY_FILTER_LIMIT)
+                .await
+        })
+        .await
+    }
+
     pub async fn list_suggestion_data(&self) -> CoreResult<TextContextSuggestionData> {
         let repo = self.inner.repository.clone();
         self.run_on_tokio(async move { repo.list_text_context_suggestion_data().await })
@@ -293,4 +339,54 @@ fn spawn_url_title_worker(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Weekday;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn core_calendar_counts_and_day_filter_round_trip() {
+        let temp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(temp.path());
+        let (core, _events) = Core::start_with_paths(paths).unwrap();
+        let handle = core.inner.handle.clone();
+
+        let saved = handle
+            .block_on(core.save_note(SaveNoteInput {
+                note_id: Some("today-note".into()),
+                body: "Calendar smoke test".into(),
+                capture_contexts: vec![],
+                request_analysis: false,
+            }))
+            .unwrap();
+
+        let saved_day = crate::logic::calendar::local_date_of(&saved.created_at, &Local).unwrap();
+        let month = YearMonth::of(saved_day);
+
+        let counts = handle
+            .block_on(core.note_counts_for_month(month, Weekday::Mon))
+            .unwrap();
+        assert_eq!(counts.get(&saved_day), Some(&1));
+
+        let day_notes = handle
+            .block_on(core.filter_notes_by_day(saved_day))
+            .unwrap();
+        assert_eq!(day_notes.date, saved_day);
+        assert_eq!(day_notes.total, 1);
+        assert_eq!(day_notes.notes.len(), 1);
+        assert_eq!(day_notes.notes[0].id, saved.id);
+        assert_eq!(day_notes.notes[0].created_at, saved.created_at);
+
+        handle.block_on(core.delete_note(saved.id)).unwrap();
+        let after_delete = handle
+            .block_on(core.note_counts_by_day(saved_day, saved_day))
+            .unwrap();
+        assert!(after_delete.is_empty());
+
+        core.shutdown();
+    }
 }

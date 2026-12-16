@@ -1,3 +1,4 @@
+pub mod calendar;
 pub mod contexts;
 pub mod draft;
 pub mod format;

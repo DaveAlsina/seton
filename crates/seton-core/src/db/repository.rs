@@ -3,16 +3,16 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 use crate::domain::capture_context::{CaptureContext, CaptureContextInput, CaptureContextKind};
 use crate::domain::note::{
-    AnalysisStatus, EditableTextContext, HighlightedText, KnownTextContext, MatchedTag, NoteDetail,
-    NoteSearchResult, RecentNote, TextContextRelationship, TextContextSuggestionData,
-    UrlLabelLookup,
+    AnalysisStatus, DayCounts, DayNotes, EditableTextContext, HighlightedText, KnownTextContext,
+    MatchedTag, NoteDetail, NoteSearchResult, RecentNote, TextContextRelationship,
+    TextContextSuggestionData, UrlLabelLookup,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::logic::format::preview_text;
@@ -22,6 +22,28 @@ use crate::logic::highlight::{
 };
 use crate::paths::AppPaths;
 use crate::url_titles::fetcher::{HttpUrlTitleFetcher, UrlTitleFetchResult, UrlTitleFetcher};
+
+const CALENDAR_COUNT_CANDIDATES_SQL: &str = "SELECT created_at
+ FROM notes
+ WHERE (CASE
+            WHEN created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+            THEN unixepoch(UPPER(created_at))
+        END) >= ?1
+   AND (CASE
+            WHEN created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+            THEN unixepoch(UPPER(created_at))
+        END) < ?2";
+
+const CALENDAR_DAY_CANDIDATES_SQL: &str = "SELECT id, created_at
+ FROM notes
+ WHERE (CASE
+            WHEN created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+            THEN unixepoch(UPPER(created_at))
+        END) >= ?1
+   AND (CASE
+            WHEN created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+            THEN unixepoch(UPPER(created_at))
+        END) < ?2";
 
 #[derive(Clone)]
 pub struct NoteRepository {
@@ -268,7 +290,7 @@ impl NoteRepository {
 
     pub async fn list_recent_notes(&self, limit: i64) -> CoreResult<Vec<RecentNote>> {
         let rows = sqlx::query_as::<_, RecentNoteRow>(
-            "SELECT id, body, last_opened_at, updated_at
+            "SELECT id, body, last_opened_at, created_at, updated_at
              FROM notes
              ORDER BY COALESCE(last_opened_at, updated_at) DESC, updated_at DESC
              LIMIT ?",
@@ -283,10 +305,14 @@ impl NoteRepository {
         Ok(rows
             .into_iter()
             .map(|row| RecentNote {
-                text_context_labels: text_context_labels.get(&row.id).cloned().unwrap_or_default(),
+                text_context_labels: text_context_labels
+                    .get(&row.id)
+                    .cloned()
+                    .unwrap_or_default(),
                 id: row.id,
                 preview: preview_text(&row.body),
                 last_opened_at: row.last_opened_at,
+                created_at: row.created_at,
                 updated_at: row.updated_at,
             })
             .collect())
@@ -347,7 +373,12 @@ impl NoteRepository {
             .into_iter()
             .map(|row| {
                 let note_id = row.id.clone();
-                row.into_domain(text_context_labels.get(&note_id).cloned().unwrap_or_default())
+                row.into_domain(
+                    text_context_labels
+                        .get(&note_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
             })
             .collect())
     }
@@ -373,6 +404,7 @@ impl NoteRepository {
                 notes.id,
                 notes.body,
                 notes.last_opened_at,
+                notes.created_at,
                 notes.updated_at
              FROM notes
              JOIN capture_contexts ON capture_contexts.note_id = notes.id
@@ -390,7 +422,7 @@ impl NoteRepository {
 
         query.push(
             ")
-             GROUP BY notes.id, notes.body, notes.last_opened_at, notes.updated_at
+             GROUP BY notes.id, notes.body, notes.last_opened_at, notes.created_at, notes.updated_at
              HAVING COUNT(DISTINCT COALESCE(text_contexts.normalized_label, LOWER(TRIM(capture_contexts.text_value)))) = ",
         );
         query.push_bind(normalized_labels.len() as i64);
@@ -411,19 +443,166 @@ impl NoteRepository {
         Ok(rows
             .into_iter()
             .map(|row| RecentNote {
-                text_context_labels: text_context_labels.get(&row.id).cloned().unwrap_or_default(),
+                text_context_labels: text_context_labels
+                    .get(&row.id)
+                    .cloned()
+                    .unwrap_or_default(),
                 id: row.id,
                 preview: preview_text(&row.body),
                 last_opened_at: row.last_opened_at,
+                created_at: row.created_at,
                 updated_at: row.updated_at,
             })
             .collect())
+    }
+
+    /// Counts notes created on each local calendar day within the inclusive
+    /// range `[from, to]` in `tz`.
+    pub async fn count_notes_by_day<Tz: TimeZone>(
+        &self,
+        from: NaiveDate,
+        to: NaiveDate,
+        tz: &Tz,
+    ) -> CoreResult<DayCounts> {
+        let (start_epoch, end_epoch) = padded_utc_epoch_bounds(from, to)?;
+
+        let rows: Vec<(String,)> = sqlx::query_as(CALENDAR_COUNT_CANDIDATES_SQL)
+            .bind(start_epoch)
+            .bind(end_epoch)
+            .fetch_all(&self.pool)
+            .await?;
+
+        let mut counts = DayCounts::new();
+        for (created_at,) in rows {
+            match DateTime::parse_from_rfc3339(&created_at) {
+                Ok(dt) => {
+                    let local_day = dt.with_timezone(tz).date_naive();
+                    if local_day >= from && local_day <= to {
+                        *counts.entry(local_day).or_insert(0) += 1;
+                    }
+                }
+                Err(err) => {
+                    log::debug!("skipping note with malformed created_at {created_at:?}: {err}");
+                }
+            }
+        }
+
+        Ok(counts)
+    }
+
+    /// Lists notes created on `date` in `tz`, ordered newest-first
+    /// (`created_at DESC, id DESC`), capped at `limit` while reporting the
+    /// exact `total` count for that day.
+    pub async fn list_notes_on_day<Tz: TimeZone>(
+        &self,
+        date: NaiveDate,
+        tz: &Tz,
+        limit: usize,
+    ) -> CoreResult<DayNotes> {
+        let (start_epoch, end_epoch) = padded_utc_epoch_bounds(date, date)?;
+        let mut tx = self.pool.begin().await?;
+
+        let candidates: Vec<(String, String)> = sqlx::query_as(CALENDAR_DAY_CANDIDATES_SQL)
+            .bind(start_epoch)
+            .bind(end_epoch)
+            .fetch_all(&mut *tx)
+            .await?;
+
+        let mut matching: Vec<(DateTime<Utc>, String)> = Vec::new();
+        for (id, created_at) in candidates {
+            match DateTime::parse_from_rfc3339(&created_at) {
+                Ok(dt) => {
+                    if dt.with_timezone(tz).date_naive() == date {
+                        matching.push((dt.with_timezone(&Utc), id));
+                    }
+                }
+                Err(err) => {
+                    log::debug!(
+                        "skipping note {id} with malformed created_at {created_at:?}: {err}"
+                    );
+                }
+            }
+        }
+
+        // Exact subsecond ordering within the day, tie-broken deterministically by id.
+        matching.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let total = u32::try_from(matching.len()).unwrap_or(u32::MAX);
+        let selected_ids: Vec<String> =
+            matching.into_iter().take(limit).map(|(_, id)| id).collect();
+
+        if selected_ids.is_empty() {
+            return Ok(DayNotes {
+                date,
+                notes: Vec::new(),
+                total,
+            });
+        }
+
+        let mut hydrated: HashMap<String, RecentNoteRow> =
+            HashMap::with_capacity(selected_ids.len());
+        let mut text_context_labels: HashMap<String, Vec<String>> =
+            HashMap::with_capacity(selected_ids.len());
+
+        // Chunk IN-clauses so even very large custom limits stay well below SQLite's bind cap.
+        for chunk in selected_ids.chunks(500) {
+            let mut query = QueryBuilder::<Sqlite>::new(
+                "SELECT id, body, last_opened_at, created_at, updated_at
+                 FROM notes
+                 WHERE id IN (",
+            );
+            {
+                let mut separated = query.separated(", ");
+                for id in chunk {
+                    separated.push_bind(id);
+                }
+            }
+            query.push(")");
+
+            let rows = query
+                .build_query_as::<RecentNoteRow>()
+                .fetch_all(&mut *tx)
+                .await?;
+            for row in rows {
+                hydrated.insert(row.id.clone(), row);
+            }
+
+            let chunk_labels = Self::load_note_text_context_labels_with(&mut *tx, chunk).await?;
+            text_context_labels.extend(chunk_labels);
+        }
+
+        let notes = selected_ids
+            .into_iter()
+            .filter_map(|id| {
+                let row = hydrated.remove(&id)?;
+                Some(RecentNote {
+                    text_context_labels: text_context_labels.remove(&id).unwrap_or_default(),
+                    id: row.id,
+                    preview: preview_text(&row.body),
+                    last_opened_at: row.last_opened_at,
+                    created_at: row.created_at,
+                    updated_at: row.updated_at,
+                })
+            })
+            .collect();
+
+        Ok(DayNotes { date, notes, total })
     }
 
     async fn load_note_text_context_labels(
         &self,
         note_ids: &[String],
     ) -> CoreResult<HashMap<String, Vec<String>>> {
+        Self::load_note_text_context_labels_with(&self.pool, note_ids).await
+    }
+
+    async fn load_note_text_context_labels_with<'e, E>(
+        executor: E,
+        note_ids: &[String],
+    ) -> CoreResult<HashMap<String, Vec<String>>>
+    where
+        E: sqlx::Executor<'e, Database = Sqlite>,
+    {
         if note_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -449,7 +628,7 @@ impl NoteRepository {
 
         let rows = query
             .build_query_as::<TextContextRow>()
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await?;
 
         let mut grouped = HashMap::<String, Vec<String>>::new();
@@ -929,7 +1108,40 @@ struct RecentNoteRow {
     id: String,
     body: String,
     last_opened_at: Option<String>,
+    created_at: String,
     updated_at: String,
+}
+
+/// Computes a half-open UTC epoch window `[start, end)` padded by ±1 UTC day
+/// around `[from, to]`. Because every real timezone offset is strictly within
+/// ±24 hours, every instant that maps to a local date in `[from, to]` falls
+/// inside this window without needing to resolve local midnight across DST.
+fn padded_utc_epoch_bounds(from: NaiveDate, to: NaiveDate) -> CoreResult<(i64, i64)> {
+    if from > to {
+        return Err(CoreError::Invalid(format!(
+            "calendar date range is inverted: {from} > {to}"
+        )));
+    }
+
+    let padded_start = from
+        .checked_sub_days(Days::new(1))
+        .ok_or_else(|| CoreError::Invalid(format!("calendar start date out of bounds: {from}")))?;
+    let padded_end_exclusive = to
+        .checked_add_days(Days::new(2))
+        .ok_or_else(|| CoreError::Invalid(format!("calendar end date out of bounds: {to}")))?;
+
+    let start_epoch = padded_start
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is always valid")
+        .and_utc()
+        .timestamp();
+    let end_epoch = padded_end_exclusive
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is always valid")
+        .and_utc()
+        .timestamp();
+
+    Ok((start_epoch, end_epoch))
 }
 
 #[derive(sqlx::FromRow)]
@@ -1357,17 +1569,17 @@ async fn find_existing_url_metadata(
     url: &str,
 ) -> CoreResult<Option<UrlTitleMetadata>> {
     let row: Option<UrlMetadataRow> = sqlx::query_as(
-            "SELECT url_label, url_title_status, url_title_error, url_title_fetched_at
+        "SELECT url_label, url_title_status, url_title_error, url_title_fetched_at
              FROM capture_contexts
              WHERE context_type = 'url'
                AND url_value = ?
                AND url_title_status IS NOT NULL
              ORDER BY COALESCE(url_title_fetched_at, updated_at) DESC, id DESC
              LIMIT 1",
-        )
-        .bind(url)
-        .fetch_optional(&mut *connection)
-        .await?;
+    )
+    .bind(url)
+    .fetch_optional(&mut *connection)
+    .await?;
 
     Ok(row.and_then(|(display_label, status, error, fetched_at)| {
         Some(UrlTitleMetadata {
@@ -1623,10 +1835,12 @@ mod tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
+    use chrono::{DateTime, NaiveDate, TimeZone, Utc};
     use tempfile::TempDir;
 
     use crate::db::schema::connect;
     use crate::domain::capture_context::{CaptureContextInput, CaptureContextKind};
+    use crate::error::CoreError;
     use crate::paths::AppPaths;
     use crate::url_titles::fetcher::{UrlTitleFetchFuture, UrlTitleFetchResult, UrlTitleFetcher};
 
@@ -1772,7 +1986,10 @@ mod tests {
             .find(|context| matches!(context.kind, CaptureContextKind::Url))
             .unwrap();
 
-        assert_eq!(url_context.display_label.as_deref(), Some("Example Article"));
+        assert_eq!(
+            url_context.display_label.as_deref(),
+            Some("Example Article")
+        );
     }
 
     #[tokio::test]
@@ -2101,6 +2318,422 @@ mod tests {
             .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "both");
+        assert!(!filtered[0].created_at.is_empty());
+    }
+
+    async fn seed_note_at(
+        repo: &NoteRepository,
+        id: &str,
+        body: &str,
+        created_at: &str,
+        tags: &[&str],
+    ) {
+        repo.save_note(SaveNoteInput {
+            note_id: Some(id.to_string()),
+            body: body.to_string(),
+            capture_contexts: tags
+                .iter()
+                .map(|tag| CaptureContextInput::Text {
+                    text: (*tag).to_string(),
+                })
+                .collect(),
+            request_analysis: false,
+        })
+        .await
+        .unwrap();
+
+        sqlx::query("UPDATE notes SET created_at = ? WHERE id = ?")
+            .bind(created_at)
+            .bind(id)
+            .execute(repo.pool())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn calendar_counts_and_day_list_handle_mixed_rfc3339_formats_and_subsecond_order() {
+        let repo = test_repo().await;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        // Day 2026-03-14 UTC: late boundary
+        seed_note_at(
+            &repo,
+            "prev-last",
+            "End of March 14",
+            "2026-03-14T23:59:59.999999999+00:00",
+            &[],
+        )
+        .await;
+        // Day 2026-03-15 UTC: mixed Z, +00:00, subseconds, and +02:00 offset
+        seed_note_at(
+            &repo,
+            "d15-midnight-z",
+            "Midnight Z",
+            "2026-03-15T00:00:00Z",
+            &["alpha"],
+        )
+        .await;
+        // Reverse IDs relative to fractional seconds so `id DESC` alone would fail.
+        seed_note_at(
+            &repo,
+            "d15-subsec-z",
+            "Same second .100",
+            "2026-03-15T12:00:00.100+00:00",
+            &[],
+        )
+        .await;
+        seed_note_at(
+            &repo,
+            "d15-subsec-a",
+            "Same second .900",
+            "2026-03-15T12:00:00.900000000+00:00",
+            &["beta"],
+        )
+        .await;
+        // Lowercase 't'/'z' RFC3339 separators
+        seed_note_at(
+            &repo,
+            "d15-lower-tz",
+            "Lowercase t and z",
+            "2026-03-15t14:00:00z",
+            &[],
+        )
+        .await;
+        // 2026-03-16T01:30:00+02:00 == 2026-03-15T23:30:00Z
+        seed_note_at(
+            &repo,
+            "d15-plus2",
+            "Offset +02:00 still March 15 UTC",
+            "2026-03-16T01:30:00+02:00",
+            &[],
+        )
+        .await;
+        // Exact tie on instant: tie-broken by id DESC ("tie-b" before "tie-a")
+        seed_note_at(&repo, "tie-a", "Tie A", "2026-03-15T15:00:00+00:00", &[]).await;
+        seed_note_at(&repo, "tie-b", "Tie B", "2026-03-15T15:00:00Z", &[]).await;
+        // Day 2026-03-16 UTC
+        seed_note_at(
+            &repo,
+            "next-first",
+            "Start of March 16",
+            "2026-03-16T00:00:00+00:00",
+            &[],
+        )
+        .await;
+
+        let counts = repo
+            .count_notes_by_day(d(2026, 3, 14), d(2026, 3, 16), &Utc)
+            .await
+            .unwrap();
+        assert_eq!(counts.get(&d(2026, 3, 14)), Some(&1));
+        assert_eq!(counts.get(&d(2026, 3, 15)), Some(&7));
+        assert_eq!(counts.get(&d(2026, 3, 16)), Some(&1));
+
+        let day15 = repo
+            .list_notes_on_day(d(2026, 3, 15), &Utc, 200)
+            .await
+            .unwrap();
+        assert_eq!(day15.date, d(2026, 3, 15));
+        assert_eq!(day15.total, 7);
+        let ids: Vec<&str> = day15.notes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "d15-plus2",
+                "tie-b",
+                "tie-a",
+                "d15-lower-tz",
+                "d15-subsec-a",
+                "d15-subsec-z",
+                "d15-midnight-z",
+            ]
+        );
+        assert_eq!(day15.notes[4].text_context_labels, vec!["beta".to_string()]);
+        assert_eq!(day15.notes[6].created_at, "2026-03-15T00:00:00Z");
+    }
+
+    #[derive(Clone, Copy)]
+    struct SwitchingDstZone {
+        switch_utc_epoch: i64,
+        before_offset_secs: i32,
+        after_offset_secs: i32,
+    }
+
+    impl TimeZone for SwitchingDstZone {
+        type Offset = chrono::FixedOffset;
+
+        fn from_offset(offset: &Self::Offset) -> Self {
+            Self {
+                switch_utc_epoch: 0,
+                before_offset_secs: offset.local_minus_utc(),
+                after_offset_secs: offset.local_minus_utc(),
+            }
+        }
+
+        fn offset_from_local_date(
+            &self,
+            _local: &NaiveDate,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            unreachable!("calendar logic must never resolve local midnight")
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            _local: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            unreachable!("calendar logic must never resolve local midnight")
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> Self::Offset {
+            let secs = if utc.and_utc().timestamp() < self.switch_utc_epoch {
+                self.before_offset_secs
+            } else {
+                self.after_offset_secs
+            };
+            chrono::FixedOffset::east_opt(secs).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn calendar_queries_respect_timezones_and_dst_transitions() {
+        let repo = test_repo().await;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        // 2026-03-15T22:30:00Z:
+        // - In UTC+9 -> 2026-03-16 07:30 (March 16)
+        // - In UTC-5 -> 2026-03-15 17:30 (March 15)
+        seed_note_at(&repo, "tz-note", "TZ check", "2026-03-15T22:30:00Z", &[]).await;
+
+        let plus_9 = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        let minus_5 = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+
+        let counts_p9 = repo
+            .count_notes_by_day(d(2026, 3, 15), d(2026, 3, 16), &plus_9)
+            .await
+            .unwrap();
+        assert_eq!(counts_p9.get(&d(2026, 3, 15)), None);
+        assert_eq!(counts_p9.get(&d(2026, 3, 16)), Some(&1));
+
+        let counts_m5 = repo
+            .count_notes_by_day(d(2026, 3, 15), d(2026, 3, 16), &minus_5)
+            .await
+            .unwrap();
+        assert_eq!(counts_m5.get(&d(2026, 3, 15)), Some(&1));
+        assert_eq!(counts_m5.get(&d(2026, 3, 16)), None);
+
+        // Nonexistent local midnight (like Sao Paulo spring-forward: -03:00 -> -02:00 at 03:00 UTC).
+        // 2026-11-01T02:59:59Z -> 2026-10-31 23:59:59 (-03:00)
+        // 2026-11-01T03:00:00Z -> 2026-11-01 01:00:00 (-02:00) — 00:00..00:59 never existed!
+        let spring_switch = DateTime::parse_from_rfc3339("2026-11-01T03:00:00Z")
+            .unwrap()
+            .timestamp();
+        let spring_tz = SwitchingDstZone {
+            switch_utc_epoch: spring_switch,
+            before_offset_secs: -3 * 3600,
+            after_offset_secs: -2 * 3600,
+        };
+        seed_note_at(&repo, "pre-gap", "Before gap", "2026-11-01T02:59:59Z", &[]).await;
+        seed_note_at(&repo, "post-gap", "After gap", "2026-11-01T03:00:00Z", &[]).await;
+
+        let spring_counts = repo
+            .count_notes_by_day(d(2026, 10, 31), d(2026, 11, 1), &spring_tz)
+            .await
+            .unwrap();
+        assert_eq!(spring_counts.get(&d(2026, 10, 31)), Some(&1));
+        assert_eq!(spring_counts.get(&d(2026, 11, 1)), Some(&1));
+
+        let nov1 = repo
+            .list_notes_on_day(d(2026, 11, 1), &spring_tz, 200)
+            .await
+            .unwrap();
+        assert_eq!(nov1.total, 1);
+        assert_eq!(nov1.notes[0].id, "post-gap");
+
+        // Fall-back 25-hour day (+02:00 -> +01:00 at 2026-10-25T01:00:00Z).
+        // Repeated local 02:30 happens at 00:30Z (+02:00) and 01:30Z (+01:00); both belong to Oct 25.
+        let fall_switch = DateTime::parse_from_rfc3339("2026-10-25T01:00:00Z")
+            .unwrap()
+            .timestamp();
+        let fall_tz = SwitchingDstZone {
+            switch_utc_epoch: fall_switch,
+            before_offset_secs: 2 * 3600,
+            after_offset_secs: 3600,
+        };
+        seed_note_at(&repo, "fall-1", "First 02:30", "2026-10-25T00:30:00Z", &[]).await;
+        seed_note_at(&repo, "fall-2", "Second 02:30", "2026-10-25T01:30:00Z", &[]).await;
+
+        let oct25 = repo
+            .list_notes_on_day(d(2026, 10, 25), &fall_tz, 200)
+            .await
+            .unwrap();
+        assert_eq!(oct25.total, 2);
+        assert_eq!(oct25.notes[0].id, "fall-2");
+        assert_eq!(oct25.notes[1].id, "fall-1");
+    }
+
+    #[tokio::test]
+    async fn calendar_ignores_malformed_timestamps_and_preserves_creation_day_on_edit() {
+        let repo = test_repo().await;
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        seed_note_at(&repo, "bad-ts", "Bad timestamp", "not-a-timestamp", &[]).await;
+        seed_note_at(&repo, "now-ts", "Literal now", "now", &[]).await;
+        seed_note_at(
+            &repo,
+            "good",
+            "Original body",
+            "2026-04-10T10:00:00+00:00",
+            &[],
+        )
+        .await;
+
+        // Edit and reopen the note; created_at must remain 2026-04-10.
+        repo.save_note(SaveNoteInput {
+            note_id: Some("good".into()),
+            body: "Edited body".into(),
+            capture_contexts: vec![],
+            request_analysis: false,
+        })
+        .await
+        .unwrap();
+        repo.open_note("good").await.unwrap();
+
+        let counts = repo
+            .count_notes_by_day(d(2026, 4, 1), d(2026, 4, 30), &Utc)
+            .await
+            .unwrap();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts.get(&d(2026, 4, 10)), Some(&1));
+
+        let day = repo
+            .list_notes_on_day(d(2026, 4, 10), &Utc, 200)
+            .await
+            .unwrap();
+        assert_eq!(day.total, 1);
+        assert_eq!(day.notes[0].id, "good");
+        assert_eq!(day.notes[0].preview, "Edited body");
+    }
+
+    #[tokio::test]
+    async fn calendar_day_list_handles_large_day_and_reports_exact_total() {
+        let repo = test_repo().await;
+        let date = NaiveDate::from_ymd_opt(2026, 5, 20).unwrap();
+
+        for i in 0..250u32 {
+            let mins = i / 60;
+            let secs = i % 60;
+            let ts = format!("2026-05-20T10:{mins:02}:{secs:02}+00:00");
+            seed_note_at(&repo, &format!("n-{i:03}"), &format!("Note {i}"), &ts, &[]).await;
+        }
+
+        let counts = repo.count_notes_by_day(date, date, &Utc).await.unwrap();
+        assert_eq!(counts.get(&date), Some(&250));
+
+        let day = repo.list_notes_on_day(date, &Utc, 200).await.unwrap();
+        assert_eq!(day.total, 250);
+        assert_eq!(day.notes.len(), 200);
+        assert_eq!(day.notes[0].id, "n-249");
+        assert_eq!(day.notes[199].id, "n-050");
+    }
+
+    #[tokio::test]
+    async fn calendar_rejects_inverted_date_range() {
+        let repo = test_repo().await;
+        let from = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        let to = NaiveDate::from_ymd_opt(2026, 6, 5).unwrap();
+
+        let err = repo.count_notes_by_day(from, to, &Utc).await.unwrap_err();
+        assert!(matches!(err, CoreError::Invalid(_)));
+    }
+
+    #[tokio::test]
+    async fn calendar_queries_use_covering_index() {
+        let repo = test_repo().await;
+        seed_note_at(&repo, "a", "Body", "2026-03-15T12:00:00+00:00", &[]).await;
+
+        let count_explain = format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::CALENDAR_COUNT_CANDIDATES_SQL
+        );
+        let count_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&count_explain)
+            .bind(1_773_446_400_i64)
+            .bind(1_773_705_600_i64)
+            .fetch_all(repo.pool())
+            .await
+            .unwrap();
+        let count_detail = count_plan
+            .iter()
+            .map(|r| r.3.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            count_detail.contains("notes_created_epoch_idx"),
+            "expected notes_created_epoch_idx in count plan, got: {count_detail}"
+        );
+        assert!(
+            count_detail.contains("COVERING INDEX"),
+            "expected covering index in count plan, got: {count_detail}"
+        );
+
+        let day_explain = format!("EXPLAIN QUERY PLAN {}", super::CALENDAR_DAY_CANDIDATES_SQL);
+        let day_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&day_explain)
+            .bind(1_773_446_400_i64)
+            .bind(1_773_705_600_i64)
+            .fetch_all(repo.pool())
+            .await
+            .unwrap();
+        let day_detail = day_plan
+            .iter()
+            .map(|r| r.3.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            day_detail.contains("notes_created_epoch_idx"),
+            "expected notes_created_epoch_idx in day plan, got: {day_detail}"
+        );
+        assert!(
+            day_detail.contains("COVERING INDEX"),
+            "expected covering index in day plan, got: {day_detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_0006_upgrades_vault_with_literal_now_created_at() {
+        let temp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(temp.path());
+        paths.ensure_dirs().unwrap();
+
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&paths.db_path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pre_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        // Simulate an existing schema-0005 database with a literal `'now'` timestamp row.
+        sqlx::raw_sql(include_str!("../../migrations/0001_initial.sql"))
+            .execute(&pre_pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO notes (id, body, content_hash, analysis_status, created_at, updated_at)
+             VALUES ('legacy-now', 'Legacy', 'h1', 'not_requested', 'now', 'now')",
+        )
+        .execute(&pre_pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0006_calendar_indexes.sql"))
+            .execute(&pre_pool)
+            .await
+            .unwrap();
+        pre_pool.close().await;
     }
 
     async fn test_repo() -> TestRepo {

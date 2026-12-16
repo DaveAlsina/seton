@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
 use std::ops::Range;
+
+use chrono::NaiveDate;
 
 use crate::domain::capture_context::CaptureContext;
 
@@ -51,8 +54,22 @@ pub struct RecentNote {
     pub id: String,
     pub preview: String,
     pub last_opened_at: Option<String>,
+    pub created_at: String,
     pub updated_at: String,
     pub text_context_labels: Vec<String>,
+}
+
+/// Sparse map of local calendar dates to the number of notes created on that day.
+/// Dates with zero notes are omitted.
+pub type DayCounts = BTreeMap<NaiveDate, u32>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayNotes {
+    pub date: NaiveDate,
+    /// Matching notes created on `date`, newest first (`created_at DESC, id DESC`).
+    pub notes: Vec<RecentNote>,
+    /// Total number of notes created on `date` (may exceed `notes.len()` if capped).
+    pub total: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
