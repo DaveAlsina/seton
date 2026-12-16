@@ -14,15 +14,9 @@ use seton_core::logic::format::format_history_timestamp;
 use seton_core::logic::suggestions::SuggestionKind;
 
 use super::SetonShell;
-use super::widgets::{ghost_button, kbd, meta, mod_key, pill, primary_button, shortcut};
+use super::widgets::{ghost_button, kbd, meta, mod_key, pill, primary_button, shortcut, url_host};
 use crate::actions::{AttachImage, NewNote, PasteImage};
 use crate::theme::SetonTheme;
-
-fn url_host(url: &str) -> String {
-    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    host.trim_start_matches("www.").to_string()
-}
 
 impl SetonShell {
     pub(super) fn render_editor(

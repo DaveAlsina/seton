@@ -26,6 +26,13 @@ pub fn shortcut(key: &str) -> String {
     }
 }
 
+/// Bare host of a URL (`https://www.a.com/x` → `a.com`) for compact chips.
+pub fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.trim_start_matches("www.").to_string()
+}
+
 /// Monospaced metadata text (dates, counts, hints).
 pub fn meta(t: &SetonTheme) -> Div {
     div()
