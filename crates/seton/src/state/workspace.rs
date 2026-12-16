@@ -1,10 +1,11 @@
 use std::time::Duration;
 
 use gpui::{AppContext, Context, Entity, Subscription, Task};
-use seton_core::CoreEvent;
+use seton_core::{CoreEvent, NoteDetail};
 
 use crate::bridge::CoreHandle;
 use crate::state::calendar::{Calendar, CalendarEvent};
+use crate::state::capture::{CaptureEvent, QuickCapture};
 use crate::state::draft::{Draft, DraftEvent};
 use crate::state::graph::{Graph, GraphEvent};
 use crate::state::library::{Library, LibraryEvent};
@@ -24,6 +25,7 @@ pub enum ActivePane {
 /// all cross-entity reactions so UI views remain purely presentational.
 pub struct Workspace {
     pub draft: Entity<Draft>,
+    pub capture: Entity<QuickCapture>,
     pub library: Entity<Library>,
     pub selection: Entity<Selection>,
     pub graph: Entity<Graph>,
@@ -37,6 +39,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let draft = cx.new(|_| Draft::new());
+        let capture = cx.new(QuickCapture::new);
         let library = cx.new(|_| Library::new());
         let selection = cx.new(|_| Selection::new());
         let graph = cx.new(|_| Graph::new());
@@ -48,10 +51,7 @@ impl Workspace {
         subscriptions.push(cx.subscribe(&draft, |ws, _draft, event, cx| match event {
             DraftEvent::Saved { note, .. } => {
                 let saved = note.clone();
-                ws.library
-                    .update(cx, |lib, cx| lib.upsert_saved_note(&saved, cx));
-                ws.calendar.update(cx, |cal, cx| cal.refresh(cx));
-                ws.show_toast("Note saved", cx);
+                ws.on_note_saved(&saved, true, cx);
             }
             DraftEvent::Deleted(note_id) => {
                 let note_id = note_id.clone();
@@ -66,11 +66,18 @@ impl Workspace {
                 ws.active_pane = ActivePane::Editor;
                 cx.notify();
             }
-            DraftEvent::Cleared => {
+            DraftEvent::Cleared | DraftEvent::ImagePickFinished => {
                 cx.notify();
             }
             DraftEvent::Warning(msg) | DraftEvent::Error(msg) => {
                 ws.show_toast(msg.clone(), cx);
+            }
+        }));
+
+        subscriptions.push(cx.subscribe(&capture, |ws, _capture, event, cx| {
+            if let CaptureEvent::Saved { note, .. } = event {
+                let saved = note.clone();
+                ws.on_note_saved(&saved, false, cx);
             }
         }));
 
@@ -134,6 +141,7 @@ impl Workspace {
 
         Self {
             draft,
+            capture,
             library,
             selection,
             graph,
@@ -142,6 +150,15 @@ impl Workspace {
             toast: None,
             toast_task: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn on_note_saved(&mut self, saved: &NoteDetail, show_toast: bool, cx: &mut Context<Self>) {
+        self.library
+            .update(cx, |lib, cx| lib.upsert_saved_note(saved, cx));
+        self.calendar.update(cx, |cal, cx| cal.refresh(cx));
+        if show_toast {
+            self.show_toast("Note saved", cx);
         }
     }
 
@@ -160,6 +177,10 @@ impl Workspace {
                 status,
             } => {
                 self.draft.update(cx, |draft, cx| {
+                    draft.apply_url_title_update(&url, display_label.as_deref(), &status, cx);
+                });
+                let capture_draft = self.capture.read(cx).draft().clone();
+                capture_draft.update(cx, |draft, cx| {
                     draft.apply_url_title_update(&url, display_label.as_deref(), &status, cx);
                 });
                 self.library.update(cx, |lib, cx| {

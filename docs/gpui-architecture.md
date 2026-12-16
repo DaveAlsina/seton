@@ -61,5 +61,17 @@ When redesigning the UI, **primarily replace `crates/seton/src/shell/` and `crat
 
 ### Vault Compatibility
 - Data dir: `dirs::data_dir()/com.seton.thoughtinbox` (override via `SETON_DATA_DIR`).
-- DB: `seton.sqlite` (WAL, FK on, migrations `0001..0005` byte-identical to Tauri).
+- DB: `seton.sqlite` (WAL, FK on, 5s busy timeout, migrations `0001..0005` byte-identical to Tauri).
 - Managed images: `capture-contexts/images/<uuid>.<ext>` (loadable directly via GPUI `img(path)`).
+
+### Quick-Capture Overlay & Single-Instance IPC
+- **CLI (`crates/seton/src/cli.rs`):** `seton` opens/focuses the main window; `seton capture [--toggle|--open] [--tag T]... [--url U]... [--text S] [--sticky|--no-sticky]` summons the floating quick-capture overlay bar.
+- **Single-instance IPC (`crates/seton-core/src/ipc.rs`):** One Seton process owns each vault via an OS file lock (`data_dir/seton.instance`) and a private Unix domain socket (`$XDG_RUNTIME_DIR/seton/<hash16>.sock`, or `$TMPDIR`/`/tmp` fallback). Warm summons forward a newline-delimited JSON request to the running process and exit immediately; cold `seton capture` launches with `CoreOptions { start_url_worker: false }` and starts the worker on demand if the main window opens.
+- **Window controller (`crates/seton/src/app.rs`):** `AppState` (GPUI `Global`) owns the main window and capture window (`app_id = "seton-capture"`, `WindowKind::PopUp` on macOS, `WindowKind::Normal` + frameless non-resizable on Linux) and keeps the process alive until all windows close and any in-flight capture save finishes.
+  - Hyprland rule: `windowrulev2 = float, center, pin, class:^(seton-capture)$`
+  - Sway rule: `for_window [app_id="seton-capture"] floating enable, sticky enable, move position center`
+- **State entity (`crates/seton/src/state/capture.rs`):** `Workspace.capture: Entity<QuickCapture>` owns its own independent `Entity<Draft>`, persists sticky tags and unsaved body to `data_dir/capture-state.json` (`seton-core/src/capture_state.rs`), and routes saves through `Workspace::on_note_saved` so the main window stays in sync automatically.
+- **Designer boundary for quick-capture (`crates/seton/src/shell/capture.rs`):**
+  - **Designer owns:** `CaptureView::render()`, layout/visual styling, theme tokens, and `CAPTURE_SIZE`.
+  - **Required wiring to keep in `render()`:** wrap the root with `self.wire_root(...)` (`QuickCapture` key context + focus + action handlers), wrap the body input with `self.body_slot()` (`CaptureBody`), and wrap the tag/URL input with `self.context_slot()` (`CaptureContextInput`).
+  - **Do not modify in UI-only work:** `actions.rs` action names & key contexts, `state/capture.rs`, `app.rs`, `cli.rs`, or `seton-core/src/ipc.rs`.

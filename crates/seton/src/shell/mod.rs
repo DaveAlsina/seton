@@ -8,6 +8,7 @@
 //! input/actions into the `Workspace` entities.
 
 mod calendar;
+pub mod capture;
 mod editor;
 mod graph;
 mod map;
@@ -174,7 +175,7 @@ impl SetonShell {
                         this.pending_delete = None;
                     }
                 }
-                DraftEvent::Warning(_) | DraftEvent::Error(_) => {}
+                DraftEvent::Warning(_) | DraftEvent::Error(_) | DraftEvent::ImagePickFinished => {}
             }),
         );
 

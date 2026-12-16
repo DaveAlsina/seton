@@ -19,6 +19,7 @@ pub enum DraftEvent {
     Deleted(String),
     Opened(NoteDetail),
     Cleared,
+    ImagePickFinished,
     Warning(String),
     Error(String),
 }
@@ -189,6 +190,19 @@ impl Draft {
         }
     }
 
+    pub fn retain_contexts(
+        &mut self,
+        predicate: impl Fn(&DraftCaptureContext) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.model.contexts.len();
+        self.model.contexts.retain(predicate);
+        if self.model.contexts.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
     pub fn new_note(&mut self, cx: &mut Context<Self>) {
         self.model.clear_all();
         self.context_input_draft.clear();
@@ -234,19 +248,24 @@ impl Draft {
         });
 
         self.pick_image_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let path_str = path.display().to_string();
-                let _ = this.update(cx, |draft, cx| {
+            let picked = receiver
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten()
+                .and_then(|paths| paths.into_iter().next());
+            let _ = this.update(cx, |draft, cx| {
+                if let Some(path) = picked {
+                    let path_str = path.display().to_string();
                     draft.add_context(
                         DraftCaptureContext::Image(DraftImage::File {
                             source_path: path_str,
                         }),
                         cx,
                     );
-                });
-            }
+                }
+                cx.emit(DraftEvent::ImagePickFinished);
+            });
         }));
     }
 

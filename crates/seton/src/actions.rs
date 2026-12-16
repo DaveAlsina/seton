@@ -35,6 +35,9 @@ actions!(
         ClearSelection,
         RefreshFailedUrlTitles,
         RefreshAllUrlTitles,
+        CaptureSave,
+        CaptureDismiss,
+        CaptureToggleSticky,
     ]
 );
 
@@ -112,5 +115,58 @@ pub fn bind_default_keys(cx: &mut App) {
         KeyBinding::new("down", NextSuggestion, Some("ContextInput > Input")),
         KeyBinding::new("up", PrevSuggestion, Some("ContextInput > Input")),
         KeyBinding::new("escape", FocusEditor, Some("ContextInput")),
+        // Floating quick-capture overlay bar.
+        KeyBinding::new("secondary-enter", CaptureSave, Some("QuickCapture")),
+        KeyBinding::new("secondary-enter", CaptureSave, Some("QuickCapture > Input")),
+        KeyBinding::new("escape", CaptureDismiss, Some("QuickCapture")),
+        KeyBinding::new("escape", CaptureDismiss, Some("QuickCapture > Input")),
+        KeyBinding::new("secondary-t", FocusContextInput, Some("QuickCapture")),
+        KeyBinding::new(
+            "secondary-t",
+            FocusContextInput,
+            Some("QuickCapture > Input"),
+        ),
+        KeyBinding::new("secondary-p", CaptureToggleSticky, Some("QuickCapture")),
+        KeyBinding::new(
+            "secondary-p",
+            CaptureToggleSticky,
+            Some("QuickCapture > Input"),
+        ),
+        KeyBinding::new("secondary-shift-i", AttachImage, Some("QuickCapture")),
+        KeyBinding::new(
+            "secondary-shift-i",
+            AttachImage,
+            Some("QuickCapture > Input"),
+        ),
+        KeyBinding::new(
+            "secondary-v",
+            PasteImage,
+            Some("QuickCapture > CaptureBody > Input"),
+        ),
+        KeyBinding::new(
+            "secondary-v",
+            PasteImage,
+            Some("QuickCapture > CaptureContextInput > Input"),
+        ),
+        KeyBinding::new(
+            "tab",
+            AcceptSuggestion,
+            Some("QuickCapture > CaptureContextInput > Input"),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            PrevSuggestion,
+            Some("QuickCapture > CaptureContextInput > Input"),
+        ),
+        KeyBinding::new(
+            "down",
+            NextSuggestion,
+            Some("QuickCapture > CaptureContextInput > Input"),
+        ),
+        KeyBinding::new(
+            "up",
+            PrevSuggestion,
+            Some("QuickCapture > CaptureContextInput > Input"),
+        ),
     ]);
 }

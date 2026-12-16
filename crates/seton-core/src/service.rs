@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,12 +31,30 @@ pub enum CoreEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CoreOptions {
+    /// Whether to start the background URL title worker immediately.
+    /// Cold quick-capture launches can start with `false` and call
+    /// `Core::ensure_url_worker_started()` if the main window opens.
+    pub start_url_worker: bool,
+}
+
+impl Default for CoreOptions {
+    fn default() -> Self {
+        Self {
+            start_url_worker: true,
+        }
+    }
+}
+
 struct CoreInner {
     rt: Mutex<Option<Runtime>>,
     handle: tokio::runtime::Handle,
     paths: AppPaths,
     repository: NoteRepository,
     url_worker_wake: Arc<Notify>,
+    url_worker_started: AtomicBool,
+    event_tx: mpsc::UnboundedSender<CoreEvent>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -59,6 +78,13 @@ impl Core {
     pub fn start_with_paths(
         paths: AppPaths,
     ) -> CoreResult<(Self, mpsc::UnboundedReceiver<CoreEvent>)> {
+        Self::start_with_options(paths, CoreOptions::default())
+    }
+
+    pub fn start_with_options(
+        paths: AppPaths,
+        options: CoreOptions,
+    ) -> CoreResult<(Self, mpsc::UnboundedReceiver<CoreEvent>)> {
         paths.ensure_dirs()?;
 
         let rt = Builder::new_multi_thread()
@@ -72,21 +98,9 @@ impl Core {
         let pool = rt.block_on(connect(&paths))?;
         let repository = NoteRepository::new(pool, paths.clone());
 
-        if let Err(err) = rt.block_on(repository.recover_stuck_url_title_jobs()) {
-            log::error!("failed to recover stuck url title jobs: {err}");
-        }
-
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let url_worker_wake = Arc::new(Notify::new());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        spawn_url_title_worker(
-            &handle,
-            repository.clone(),
-            Arc::clone(&url_worker_wake),
-            shutdown_rx,
-            event_tx,
-        );
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
         let core = Self {
             inner: Arc::new(CoreInner {
@@ -95,11 +109,42 @@ impl Core {
                 paths,
                 repository,
                 url_worker_wake,
+                url_worker_started: AtomicBool::new(false),
+                event_tx,
                 shutdown_tx,
             }),
         };
 
+        if options.start_url_worker {
+            core.ensure_url_worker_started();
+        }
+
         Ok((core, event_rx))
+    }
+
+    /// Starts the background URL title worker at most once. Safe to call from
+    /// any thread; recovers stuck jobs before polling.
+    pub fn ensure_url_worker_started(&self) {
+        if self
+            .inner
+            .url_worker_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let repo = self.inner.repository.clone();
+        let wake = Arc::clone(&self.inner.url_worker_wake);
+        let shutdown_rx = self.inner.shutdown_tx.subscribe();
+        let event_tx = self.inner.event_tx.clone();
+
+        self.inner.handle.spawn(async move {
+            if let Err(err) = repo.recover_stuck_url_title_jobs().await {
+                log::error!("failed to recover stuck url title jobs: {err}");
+            }
+            run_url_title_worker(repo, wake, shutdown_rx, event_tx).await;
+        });
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -109,7 +154,7 @@ impl Core {
     /// Gracefully stops the background worker, closes the SQLite pool, and shuts
     /// down the Tokio runtime.
     pub fn shutdown(&self) {
-        let _ = self.inner.shutdown_tx.send(true);
+        self.inner.shutdown_tx.send_replace(true);
         let rt = self.inner.rt.lock().ok().and_then(|mut guard| guard.take());
         if let Some(rt) = rt {
             rt.block_on(self.inner.repository.pool().close());
@@ -298,47 +343,44 @@ impl Core {
     }
 }
 
-fn spawn_url_title_worker(
-    handle: &tokio::runtime::Handle,
+async fn run_url_title_worker(
     repository: NoteRepository,
     wake: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
 ) {
-    handle.spawn(async move {
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        match repository.process_next_url_title_job().await {
+            Ok(Some(processed)) => {
+                let _ = event_tx.send(CoreEvent::UrlTitleUpdated {
+                    url: processed.url,
+                    display_label: processed.display_label,
+                    status: processed.status,
+                });
+                continue;
             }
-            match repository.process_next_url_title_job().await {
-                Ok(Some(processed)) => {
-                    let _ = event_tx.send(CoreEvent::UrlTitleUpdated {
-                        url: processed.url,
-                        display_label: processed.display_label,
-                        status: processed.status,
-                    });
-                    continue;
+            Ok(None) => {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                 }
-                Ok(None) => {
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        _ = wake.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                    }
+            }
+            Err(error) => {
+                if *shutdown_rx.borrow() {
+                    break;
                 }
-                Err(error) => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    log::error!("url title worker failed: {error}");
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
-                    }
+                log::error!("url title worker failed: {error}");
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
                 }
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]

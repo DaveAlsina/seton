@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod calendar;
+pub mod capture;
 pub mod draft;
 pub mod graph;
 pub mod library;

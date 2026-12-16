@@ -1,11 +1,14 @@
+pub mod capture_state;
 pub mod db;
 pub mod domain;
 pub mod error;
+pub mod ipc;
 pub mod logic;
 pub mod paths;
 pub mod service;
 pub mod url_titles;
 
+pub use capture_state::CaptureState;
 pub use db::repository::{NoteRepository, ProcessedUrlTitleJob, SaveNoteInput};
 pub use domain::capture_context::{CaptureContext, CaptureContextInput, CaptureContextKind};
 pub use domain::note::{
@@ -14,6 +17,10 @@ pub use domain::note::{
     TextContextSuggestionData, UrlLabelLookup, WorkspaceBootstrap,
 };
 pub use error::{CoreError, CoreResult};
+pub use ipc::{
+    Acquired, CapturePrefill, IPC_PROTOCOL_VERSION, InstanceClient, IpcCommand, IpcRequest,
+    IpcResponse, PrimaryGuard, PrimaryInstance, SendOutcome, acquire as acquire_instance,
+};
 pub use logic::calendar::{
     DayStep, Density, GridDay, MonthGrid, YearMonth, build_month_grid, density, format_day,
     format_month_title, grid_range, local_date_of, shift_month, step_day, today_in, weekday_labels,
@@ -23,6 +30,6 @@ pub use logic::rail::{
 };
 pub use paths::{APP_IDENTIFIER, AppPaths, DATA_DIR_ENV_VAR};
 pub use service::{
-    Core, CoreEvent, DEFAULT_DAY_FILTER_LIMIT, DEFAULT_GRAPH_FILTER_LIMIT, DEFAULT_RECENT_LIMIT,
-    DEFAULT_SEARCH_LIMIT,
+    Core, CoreEvent, CoreOptions, DEFAULT_DAY_FILTER_LIMIT, DEFAULT_GRAPH_FILTER_LIMIT,
+    DEFAULT_RECENT_LIMIT, DEFAULT_SEARCH_LIMIT,
 };
