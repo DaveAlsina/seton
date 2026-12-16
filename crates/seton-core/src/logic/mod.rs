@@ -5,5 +5,6 @@ pub mod format;
 pub mod graph;
 pub mod highlight;
 pub mod math;
+pub mod rail;
 pub mod selection;
 pub mod suggestions;

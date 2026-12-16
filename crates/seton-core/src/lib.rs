@@ -18,6 +18,9 @@ pub use logic::calendar::{
     DayStep, Density, GridDay, MonthGrid, YearMonth, build_month_grid, density, format_day,
     format_month_title, grid_range, local_date_of, shift_month, step_day, today_in, weekday_labels,
 };
+pub use logic::rail::{
+    RAIL_SLOT_COUNT, RailSource, move_index, resolve_slot, slot_index, slot_label,
+};
 pub use paths::{APP_IDENTIFIER, AppPaths, DATA_DIR_ENV_VAR};
 pub use service::{
     Core, CoreEvent, DEFAULT_DAY_FILTER_LIMIT, DEFAULT_GRAPH_FILTER_LIMIT, DEFAULT_RECENT_LIMIT,
