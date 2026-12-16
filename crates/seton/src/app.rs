@@ -224,7 +224,8 @@ impl AppState {
                     .await;
                 match first {
                     Ok(handle) => Ok(handle),
-                    Err(_) => {
+                    Err(layer_err) => {
+                        eprintln!("layer-shell open_window failed ({layer_err:#}), falling back to normal window");
                         let ws_fallback = workspace.clone();
                         cx.open_window(make_options(WindowKind::Normal), move |window, cx| {
                             SetonTheme::install(window, cx);
@@ -270,7 +271,8 @@ impl AppState {
                     }
                 }
                 Err(err) => {
-                    log::error!("failed to open Seton quick-capture window: {err}");
+                    eprintln!("failed to open Seton quick-capture window: {err:#}");
+                    log::error!("failed to open Seton quick-capture window: {err:#}");
                 }
             });
         })
