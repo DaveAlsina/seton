@@ -21,6 +21,18 @@ pub enum ActivePane {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastAction {
+    UndoRemoveContext,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Toast {
+    pub message: String,
+    pub action_label: Option<String>,
+    pub action: Option<ToastAction>,
+}
+
 /// Root state coordinator that owns the focused domain entities and wires
 /// all cross-entity reactions so UI views remain purely presentational.
 pub struct Workspace {
@@ -31,7 +43,7 @@ pub struct Workspace {
     pub graph: Entity<Graph>,
     pub calendar: Entity<Calendar>,
     pub active_pane: ActivePane,
-    pub toast: Option<String>,
+    pub toast: Option<Toast>,
     toast_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -53,6 +65,11 @@ impl Workspace {
                 let saved = note.clone();
                 ws.on_note_saved(&saved, true, cx);
             }
+            DraftEvent::SynthesisSaved(note) => {
+                let saved = note.clone();
+                ws.on_note_saved(&saved, false, cx);
+                ws.show_toast("Saved linked note", cx);
+            }
             DraftEvent::Deleted(note_id) => {
                 let note_id = note_id.clone();
                 ws.library
@@ -68,6 +85,14 @@ impl Workspace {
             }
             DraftEvent::Cleared | DraftEvent::ImagePickFinished => {
                 cx.notify();
+            }
+            DraftEvent::ContextRemoved { label } => {
+                ws.show_action_toast(
+                    format!("Removed {label}"),
+                    "Undo",
+                    ToastAction::UndoRemoveContext,
+                    cx,
+                );
             }
             DraftEvent::Warning(msg) | DraftEvent::Error(msg) => {
                 ws.show_toast(msg.clone(), cx);
@@ -94,7 +119,13 @@ impl Workspace {
             }
             LibraryEvent::ResultsChanged => {}
             LibraryEvent::ContextRenamed => {
-                ws.show_toast("Context tag renamed", cx);
+                ws.show_toast("Tag renamed", cx);
+            }
+            LibraryEvent::ContextMerged => {
+                ws.show_toast("Tags merged", cx);
+            }
+            LibraryEvent::ContextDeleted => {
+                ws.show_toast("Tag deleted", cx);
             }
             LibraryEvent::UrlRefreshQueued => {
                 ws.show_toast("URL title refresh queued", cx);
@@ -191,11 +222,54 @@ impl Workspace {
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.toast = Some(message.into());
+        self.set_toast(
+            Toast {
+                message: message.into(),
+                action_label: None,
+                action: None,
+            },
+            Duration::from_millis(2000),
+            cx,
+        );
+    }
+
+    pub fn show_action_toast(
+        &mut self,
+        message: impl Into<String>,
+        action_label: impl Into<String>,
+        action: ToastAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_toast(
+            Toast {
+                message: message.into(),
+                action_label: Some(action_label.into()),
+                action: Some(action),
+            },
+            Duration::from_millis(4500),
+            cx,
+        );
+    }
+
+    pub fn trigger_toast_action(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.toast.as_ref().and_then(|t| t.action) else {
+            return;
+        };
+        self.toast = None;
+        self.toast_task = None;
+        match action {
+            ToastAction::UndoRemoveContext => {
+                self.draft
+                    .update(cx, |draft, cx| draft.undo_remove_context(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_toast(&mut self, toast: Toast, duration: Duration, cx: &mut Context<Self>) {
+        self.toast = Some(toast);
         self.toast_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2000))
-                .await;
+            cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |ws, cx| {
                 ws.toast = None;
                 cx.notify();

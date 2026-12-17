@@ -5,6 +5,8 @@ pub mod format;
 pub mod graph;
 pub mod highlight;
 pub mod math;
+pub mod memory;
 pub mod rail;
+pub mod resonance;
 pub mod selection;
 pub mod suggestions;

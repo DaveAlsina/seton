@@ -6,14 +6,14 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::{
     App, AppContext, Bounds, Entity, Global, Subscription, WindowBackgroundAppearance,
     WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, px, size,
 };
-#[cfg(target_os = "linux")]
-use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui_component::Root;
-use seton_core::{CapturePrefill, IpcCommand, IpcRequest};
+use seton_core::{CapturePrefill, IpcCommand, IpcRequest, detect_active_context};
 
 use crate::bridge::CoreHandle;
 use crate::shell::SetonShell;
@@ -122,17 +122,21 @@ impl AppState {
         .detach();
     }
 
-    pub fn handle_capture(toggle: bool, prefill: CapturePrefill, cx: &mut App) {
+    pub fn handle_capture(toggle: bool, mut prefill: CapturePrefill, cx: &mut App) {
         let existing = cx.global::<Self>().capture_window;
         if let Some(handle) = existing {
             let is_active = handle
                 .update(cx, |_, window, _| window.is_window_active())
                 .unwrap_or(false);
 
-            if toggle && is_active && prefill.is_empty() {
+            if toggle && is_active && !prefill.has_explicit_prefill() {
                 let capture = cx.global::<Self>().workspace.read(cx).capture.clone();
                 capture.update(cx, |c, cx| c.dismiss(cx));
                 return;
+            }
+
+            if prefill.active_context.is_none() {
+                prefill.active_context = detect_active_context();
             }
 
             let capture = cx.global::<Self>().workspace.read(cx).capture.clone();
@@ -152,7 +156,7 @@ impl AppState {
                 return;
             }
             cx.global_mut::<Self>().capture_window = None;
-        } else if toggle && prefill.is_empty() {
+        } else if toggle && !prefill.has_explicit_prefill() {
             // If a WM hotkey briefly took focus and triggered blur-dismiss just
             // milliseconds before this toggle arrived, stay closed instead of
             // flickering back open.
@@ -169,7 +173,13 @@ impl AppState {
         Self::open_capture(prefill, cx);
     }
 
-    fn open_capture(prefill: CapturePrefill, cx: &mut App) {
+    fn open_capture(mut prefill: CapturePrefill, cx: &mut App) {
+        // Detect the currently focused window in the primary instance as well,
+        // so even an older `seton capture` client binary (e.g. from a Hyprland
+        // keybind) still gets active-window context before QuickCapture steals focus.
+        if prefill.active_context.is_none() {
+            prefill.active_context = detect_active_context();
+        }
         let workspace = cx.global::<Self>().workspace.clone();
         let capture = workspace.read(cx).capture.clone();
         cx.global_mut::<Self>().last_blur_dismiss = None;

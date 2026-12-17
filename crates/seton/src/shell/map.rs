@@ -719,9 +719,7 @@ impl SetonShell {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| this.map_mouse_up(ev, cx)),
             )
-            .on_scroll(
-                cx.listener(|this, ev: &ScrollEvent, _, cx| this.map_scroll(ev, cx)),
-            )
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.map_scroll(ev, cx)))
             .child(edges_canvas)
             .children(nodes)
             .child(hint)

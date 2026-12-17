@@ -78,7 +78,9 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" => Ok(Command::Version),
         "capture" => parse_capture_args(iter),
-        other => Err(UsageError::new(format!("unknown command or option: {other}"))),
+        other => Err(UsageError::new(format!(
+            "unknown command or option: {other}"
+        ))),
     }
 }
 
@@ -157,7 +159,10 @@ mod tests {
         assert_eq!(parse(&["seton"]).unwrap(), Command::Main);
         assert_eq!(parse(&["seton", "--help"]).unwrap(), Command::Help);
         assert_eq!(parse(&["seton", "-h"]).unwrap(), Command::Help);
-        assert_eq!(parse(&["seton", "capture", "--help"]).unwrap(), Command::Help);
+        assert_eq!(
+            parse(&["seton", "capture", "--help"]).unwrap(),
+            Command::Help
+        );
         assert_eq!(parse(&["seton", "--version"]).unwrap(), Command::Version);
         assert_eq!(parse(&["seton", "-V"]).unwrap(), Command::Version);
     }

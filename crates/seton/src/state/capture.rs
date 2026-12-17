@@ -1,6 +1,6 @@
 use gpui::{AppContext, Context, Entity, EventEmitter, Subscription};
 use seton_core::logic::contexts::DraftCaptureContext;
-use seton_core::{CapturePrefill, CaptureState, NoteDetail};
+use seton_core::{ActiveContext, CapturePrefill, CaptureState, NoteDetail};
 
 use crate::bridge::CoreHandle;
 use crate::state::draft::{Draft, DraftEvent};
@@ -40,6 +40,10 @@ pub struct QuickCapture {
     sticky_labels: Vec<String>,
     status: CaptureStatus,
     picking_image: bool,
+    /// Optional snapshot of the focused window/video/webpage/PDF/Zotero item
+    /// captured when QuickCapture was summoned. Never attached unless the user
+    /// explicitly pins it (`Alt+C` or click `pin`).
+    active_context: Option<ActiveContext>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,6 +56,7 @@ impl QuickCapture {
 
         let draft = cx.new(|_| Draft::new());
         draft.update(cx, |draft, cx| {
+            draft.set_sticky_contexts(persisted.sticky, cx);
             if !persisted.pending_body.is_empty() {
                 draft.set_body(persisted.pending_body.clone(), cx);
             }
@@ -76,7 +81,10 @@ impl QuickCapture {
                             .collect();
                         capture.sticky_labels = text_labels;
                         draft.update(cx, |d, cx| {
-                            d.retain_contexts(|c| matches!(c, DraftCaptureContext::Text { .. }), cx);
+                            d.retain_contexts(
+                                |c| matches!(c, DraftCaptureContext::Text { .. }),
+                                cx,
+                            );
                         });
                     } else {
                         capture.sticky_labels.clear();
@@ -86,6 +94,7 @@ impl QuickCapture {
                     }
 
                     capture.status = CaptureStatus::Idle;
+                    capture.active_context = None;
                     capture.persist_state_with_body(String::new(), cx);
                     cx.emit(CaptureEvent::Saved {
                         note: saved,
@@ -118,7 +127,11 @@ impl QuickCapture {
                 capture.picking_image = false;
                 cx.notify();
             }
-            DraftEvent::Cleared | DraftEvent::Deleted(_) | DraftEvent::Opened(_) => {}
+            DraftEvent::ContextRemoved { .. }
+            | DraftEvent::SynthesisSaved(_)
+            | DraftEvent::Cleared
+            | DraftEvent::Deleted(_)
+            | DraftEvent::Opened(_) => {}
         });
 
         Self {
@@ -127,6 +140,7 @@ impl QuickCapture {
             sticky_labels: persisted.sticky_labels,
             status: CaptureStatus::Idle,
             picking_image: false,
+            active_context: None,
             _subscriptions: vec![sub],
         }
     }
@@ -152,6 +166,40 @@ impl QuickCapture {
         self.picking_image
     }
 
+    pub fn active_context(&self) -> Option<&ActiveContext> {
+        self.active_context.as_ref()
+    }
+
+    /// Pins the detected active window/video/webpage/PDF/Zotero context into
+    /// the current capture draft (as a clickable URL/deep-link if available,
+    /// or as a clean text reference otherwise).
+    pub fn pin_active_context(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(active) = self.active_context.take() else {
+            return false;
+        };
+        let label = match &active.subtitle {
+            Some(sub) if active.kind == seton_core::ActiveContextKind::Video => {
+                format!("{} ({sub})", active.title)
+            }
+            _ => active.title.clone(),
+        };
+        let attached = self.draft.update(cx, |draft, cx| {
+            if let Some(url) = active.url.as_ref() {
+                draft.add_url_context_with_label(url.clone(), Some(label), cx)
+            } else {
+                draft.add_text_context(active.title.clone(), cx)
+            }
+        });
+        cx.notify();
+        attached
+    }
+
+    pub fn dismiss_active_context(&mut self, cx: &mut Context<Self>) {
+        if self.active_context.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn set_picking_image(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.picking_image != active {
             self.picking_image = active;
@@ -166,12 +214,18 @@ impl QuickCapture {
         self.status = CaptureStatus::Idle;
 
         if let Some(prefill) = prefill {
+            self.active_context = prefill.active_context;
             if let Some(sticky) = prefill.sticky {
                 self.sticky = sticky;
+                self.draft
+                    .update(cx, |draft, cx| draft.set_sticky_contexts(sticky, cx));
                 if !sticky {
                     self.sticky_labels.clear();
                     self.draft.update(cx, |draft, cx| {
-                        draft.retain_contexts(|c| !matches!(c, DraftCaptureContext::Text { .. }), cx);
+                        draft.retain_contexts(
+                            |c| !matches!(c, DraftCaptureContext::Text { .. }),
+                            cx,
+                        );
                     });
                 }
             }
@@ -267,6 +321,9 @@ impl QuickCapture {
 
     pub fn toggle_sticky(&mut self, cx: &mut Context<Self>) {
         self.sticky = !self.sticky;
+        let sticky = self.sticky;
+        self.draft
+            .update(cx, |draft, cx| draft.set_sticky_contexts(sticky, cx));
         if self.sticky {
             self.sync_sticky_labels_from_draft(cx);
         } else {
@@ -277,7 +334,10 @@ impl QuickCapture {
     }
 
     pub fn clear_status(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.status, CaptureStatus::Warning(_) | CaptureStatus::Error(_)) {
+        if matches!(
+            self.status,
+            CaptureStatus::Warning(_) | CaptureStatus::Error(_)
+        ) {
             self.status = CaptureStatus::Idle;
             cx.notify();
         }

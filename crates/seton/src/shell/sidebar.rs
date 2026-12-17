@@ -13,9 +13,9 @@ use gpui_component::input::Input;
 use seton_core::logic::format::format_history_timestamp;
 use seton_core::{HighlightedText, RailSource, RecentNote, slot_label};
 
-use super::SetonShell;
 use super::calendar::day_caption;
 use super::widgets::{check_box, eyebrow, ghost_button, kbd, meta, mod_key, shortcut};
+use super::{SetonShell, SidebarTab};
 use crate::actions::{ToggleCalendar, ToggleGraph, ToggleSettings};
 use crate::state::workspace::ActivePane;
 use crate::theme::SetonTheme;
@@ -152,51 +152,35 @@ impl SetonShell {
             .map(|r| selection.is_note_selected(&r.id))
             .collect();
         let filter_loading = library.is_filter_loading();
+        let tag_total = library.editable_text_contexts().len();
+        let tags_tab = self.sidebar_tab == SidebarTab::Tags;
+        let tags: Vec<(String, String, i64)> = if tags_tab {
+            let q = query.to_lowercase();
+            library
+                .editable_text_contexts()
+                .iter()
+                .filter(|c| q.is_empty() || c.normalized_label.contains(&q))
+                .map(|c| (c.id.clone(), c.label.clone(), c.use_count))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let matching = library.filtered_notes().len();
 
         // ── list caption ────────────────────────────────────────────────
-        let caption: AnyElement =
-            match (source, day) {
-                (RailSource::Search, _) => eyebrow(
-                    &t,
-                    match rows.len() {
-                        0 => format!("Nothing matches “{query}”"),
-                        1 => "1 match".to_string(),
-                        n => format!("{n} matches"),
-                    },
-                )
-                .into_any_element(),
-                (RailSource::Day, Some(day)) => {
-                    let day_loading = library.is_day_loading();
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(4.0))
-                                .items_center()
-                                .child(meta(&t).text_color(t.accent).child(day_caption(
-                                    day,
-                                    rows.len(),
-                                    library.day_total(),
-                                )))
-                                .when(day_loading, |el| el.child(eyebrow(&t, "…")))
-                                .when(!day_loading && rows.is_empty(), |el| {
-                                    el.child(eyebrow(&t, "· nothing"))
-                                }),
-                        )
-                        .child(
-                            ghost_button(&t, "clear-day", "Clear")
-                                .text_size(t.meta_size)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.calendar(cx).update(cx, |c, cx| c.select(None, cx));
-                                })),
-                        )
-                        .into_any_element()
-                }
-                (RailSource::Tag, _) => div()
+        let caption: AnyElement = match (source, day) {
+            (RailSource::Search, _) => eyebrow(
+                &t,
+                match rows.len() {
+                    0 => format!("Nothing matches “{query}”"),
+                    1 => "1 match".to_string(),
+                    n => format!("{n} matches"),
+                },
+            )
+            .into_any_element(),
+            (RailSource::Day, Some(day)) => {
+                let day_loading = library.is_day_loading();
+                div()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -204,33 +188,51 @@ impl SetonShell {
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .gap(px(4.0))
                             .items_center()
-                            .child(eyebrow(&t, "Tagged"))
-                            .children(filter.iter().map(|label| {
-                                meta(&t).text_color(t.accent).child(format!("#{label}"))
-                            }))
-                            .when(filter_loading, |el| el.child(eyebrow(&t, "…"))),
+                            .child(meta(&t).text_color(t.accent).child(day_caption(
+                                day,
+                                rows.len(),
+                                library.day_total(),
+                            )))
+                            .when(day_loading, |el| el.child(eyebrow(&t, "…")))
+                            .when(!day_loading && rows.is_empty(), |el| {
+                                el.child(eyebrow(&t, "· nothing"))
+                            }),
                     )
                     .child(
-                        ghost_button(&t, "clear-filter", "Clear")
+                        ghost_button(&t, "clear-day", "Clear")
                             .text_size(t.meta_size)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.graph(cx).update(cx, |g, cx| g.clear_filter(cx));
+                                this.calendar(cx).update(cx, |c, cx| c.select(None, cx));
                             })),
                     )
-                    .into_any_element(),
-                _ => eyebrow(
-                    &t,
-                    if rows.is_empty() {
-                        "No notes yet"
-                    } else {
-                        "Recent"
-                    },
-                )
-                .into_any_element(),
-            };
+                    .into_any_element()
+            }
+            // The active tags themselves sit in the pill strip above.
+            (RailSource::Tag, _) => eyebrow(
+                &t,
+                if filter_loading {
+                    "…".to_string()
+                } else {
+                    match rows.len() {
+                        0 => "No note carries all of these".to_string(),
+                        1 => "1 note".to_string(),
+                        n => format!("{n} notes"),
+                    }
+                },
+            )
+            .into_any_element(),
+            _ => eyebrow(
+                &t,
+                if rows.is_empty() {
+                    "No notes yet"
+                } else {
+                    "Recent"
+                },
+            )
+            .into_any_element(),
+        };
 
         // ── rows ────────────────────────────────────────────────────────
         let mut list = div()
@@ -349,6 +351,17 @@ impl SetonShell {
                 .child(kbd(&t, shortcut("B")))
         };
 
+        let filter_strip = if filter.is_empty() {
+            None
+        } else {
+            Some(self.render_filter_strip(&t, &filter, cx))
+        };
+        let tags_view = if tags_tab {
+            Some(self.render_sidebar_tags(&t, tags, &filter, matching, filter_loading, &query, cx))
+        } else {
+            None
+        };
+
         let map_active = pane == ActivePane::Graph;
         let calendar_active = pane == ActivePane::Calendar;
 
@@ -424,9 +437,394 @@ impl SetonShell {
                         .text_size(t.small_size),
                 ),
             )
-            .child(div().px(px(18.0)).pb(px(6.0)).child(caption))
-            .child(list)
+            .child(self.render_sidebar_tab_switch(&t, tag_total, cx))
+            .children(filter_strip)
+            .map(|el| match tags_view {
+                Some(view) => el.child(view),
+                None => el
+                    .child(div().px(px(18.0)).pb(px(6.0)).child(caption))
+                    .child(list),
+            })
             .child(footer)
+    }
+
+    /// `Notes | Tags (N)`: a hairline-framed segmented switch under search.
+    fn render_sidebar_tab_switch(
+        &self,
+        t: &SetonTheme,
+        tag_total: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current = self.sidebar_tab;
+        let segment =
+            |id: &'static str, tab: SidebarTab, label: &'static str, count: Option<usize>| {
+                let active = current == tab;
+                let fg = t.fg;
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .text_size(t.small_size)
+                    .cursor_pointer()
+                    .map(|el| {
+                        if active {
+                            el.bg(t.bg)
+                                .border_1()
+                                .border_color(t.rule)
+                                .text_color(t.fg)
+                                .shadow_sm()
+                        } else {
+                            el.text_color(t.muted).hover(move |s| s.text_color(fg))
+                        }
+                    })
+                    .child(label)
+                    .when_some(count, |el, n| {
+                        el.child(
+                            meta(t)
+                                .text_color(if active { t.accent } else { t.faint })
+                                .child(n.to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sidebar_tab = tab;
+                        this.sidebar_tag_renaming = None;
+                        this.sidebar_tag_pending_delete = None;
+                        cx.notify();
+                    }))
+            };
+        div()
+            .px(px(14.0))
+            .pb(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(7.0))
+                    .bg(t.hover)
+                    .child(segment("rail-tab-notes", SidebarTab::Notes, "Notes", None))
+                    .child(segment(
+                        "rail-tab-tags",
+                        SidebarTab::Tags,
+                        "Tags",
+                        Some(tag_total),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// Active AND-filter tags as removable pills, plus `Clear`.
+    fn render_filter_strip(
+        &self,
+        t: &SetonTheme,
+        filter: &[String],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (accent, danger) = (t.accent, t.danger);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .px(px(14.0))
+            .pb(px(10.0))
+            .children(filter.iter().enumerate().map(|(ix, label)| {
+                let remove = label.clone();
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(22.0))
+                    .pl(px(8.0))
+                    .rounded(px(999.0))
+                    .bg(t.accent_soft)
+                    .text_size(t.small_size)
+                    .text_color(accent)
+                    .child(format!("#{label}"))
+                    .child(
+                        div()
+                            .id(("filter-pill-x", ix))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.0))
+                            .rounded(px(999.0))
+                            .text_size(px(11.5))
+                            .cursor_pointer()
+                            .opacity(0.6)
+                            .hover(move |s| s.opacity(1.0).text_color(danger))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_filter_tag(remove.clone(), window, cx);
+                            }))
+                            .child("×"),
+                    )
+            }))
+            .child(
+                ghost_button(t, "clear-filter", "Clear")
+                    .text_size(t.meta_size)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.graph(cx).update(cx, |g, cx| g.clear_filter(cx));
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// The Tags tab: every tag in the vault, one click to filter by it,
+    /// hover to rename/merge or delete.
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_tags(
+        &self,
+        t: &SetonTheme,
+        tags: Vec<(String, String, i64)>,
+        filter: &[String],
+        matching: usize,
+        loading: bool,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let banner = (!filter.is_empty()).then(|| {
+            let (accent, accent_fg) = (t.accent, t.accent_fg);
+            div()
+                .id("tags-view-matching")
+                .flex()
+                .items_center()
+                .justify_between()
+                .mx(px(14.0))
+                .mb(px(8.0))
+                .px(px(10.0))
+                .h(px(28.0))
+                .rounded(t.radius_sm)
+                .border_1()
+                .border_color(t.accent_soft)
+                .text_size(t.small_size)
+                .text_color(accent)
+                .cursor_pointer()
+                .hover(move |s| s.bg(accent).text_color(accent_fg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_tab = SidebarTab::Notes;
+                    cx.notify();
+                }))
+                .child(if loading {
+                    "Finding notes…".to_string()
+                } else {
+                    match matching {
+                        1 => "View 1 matching note".to_string(),
+                        n => format!("View {n} matching notes"),
+                    }
+                })
+                .child("→")
+        });
+
+        let mut list = div()
+            .id("sidebar-tags")
+            .track_scroll(&self.sidebar_tags_scroll)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(8.0))
+            .pb(px(12.0))
+            .gap(px(1.0));
+
+        if tags.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(14.0))
+                    .font_family(t.prose_font.clone())
+                    .italic()
+                    .text_size(t.small_size)
+                    .text_color(t.muted)
+                    .child(if query.is_empty() {
+                        "No tags yet. Press Ctrl+T in a note to add some.".to_string()
+                    } else {
+                        format!("No tag matches “{query}”.")
+                    }),
+            );
+        }
+
+        for (ix, (id, label, count)) in tags.into_iter().enumerate() {
+            let active = filter.iter().any(|f| f.eq_ignore_ascii_case(&label));
+            if self.sidebar_tag_renaming.as_deref() == Some(id.as_str()) {
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(t.radius)
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.accent)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().text_color(t.accent).child("#"))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.sidebar_tag_rename_input)
+                                            .appearance(false)
+                                            .px_0()
+                                            .text_size(t.small_size),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            meta(t)
+                                .text_color(t.faint)
+                                .child("↵ save · type an existing name to merge"),
+                        ),
+                );
+                continue;
+            }
+            list = list.child(self.render_sidebar_tag_row(t, ix, id, label, count, active, cx));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .children(banner)
+            .child(list)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_tag_row(
+        &self,
+        t: &SetonTheme,
+        ix: usize,
+        id: String,
+        label: String,
+        count: i64,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group: SharedString = format!("tag-row-{id}").into();
+        let armed = self.sidebar_tag_pending_delete.as_deref() == Some(id.as_str());
+        let (hover_bg, fg, danger) = (t.hover, t.fg, t.danger);
+        let (toggle_label, rename_id, rename_label, del_id, hover_id) =
+            (label.clone(), id.clone(), label.clone(), id.clone(), id);
+
+        div()
+            .id(("sidebar-tag", ix))
+            .group(group.clone())
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(t.radius)
+            .cursor_pointer()
+            .text_size(t.small_size)
+            .map(|el| {
+                if active {
+                    el.bg(t.accent_soft)
+                } else {
+                    el.hover(move |s| s.bg(hover_bg))
+                }
+            })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if !*hovered
+                    && this.sidebar_tag_pending_delete.as_deref() == Some(hover_id.as_str())
+                {
+                    this.sidebar_tag_pending_delete = None;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_filter_tag(toggle_label.clone(), window, cx);
+            }))
+            .child(check_box(t, active))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if active { t.fg } else { t.ink_soft })
+                    .child(div().text_color(t.accent).opacity(0.75).child("#"))
+                    .child(label),
+            )
+            // Count gives way to the actions on hover.
+            .child(
+                meta(t)
+                    .flex_none()
+                    .text_color(if active { t.accent } else { t.faint })
+                    .when(!armed, |el| {
+                        el.group_hover(group.clone(), |s| s.opacity(0.0))
+                    })
+                    .when(armed, |el| el.opacity(0.0))
+                    .child(count.to_string()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .when(!armed, |el| {
+                        el.opacity(0.0)
+                            .group_hover(group.clone(), |s| s.opacity(1.0))
+                    })
+                    .child(
+                        div()
+                            .id(("sidebar-tag-rename", ix))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(t.radius_sm)
+                            .font_family(t.mono_font.clone())
+                            .text_size(t.meta_size)
+                            .text_color(t.muted)
+                            .hover(move |s| s.text_color(fg).bg(hover_bg))
+                            .when(armed, |el| el.invisible())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.start_sidebar_tag_rename(
+                                    rename_id.clone(),
+                                    rename_label.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Rename"),
+                    )
+                    .child(
+                        div()
+                            .id(("sidebar-tag-del", ix))
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(t.radius_sm)
+                            .font_family(t.mono_font.clone())
+                            .text_size(t.meta_size)
+                            .map(|el| {
+                                if armed {
+                                    el.bg(danger).text_color(t.accent_fg).child("Delete?")
+                                } else {
+                                    el.text_color(t.muted)
+                                        .hover(move |s| s.text_color(danger))
+                                        .child("×")
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.arm_or_delete_sidebar_tag(del_id.clone(), cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Fixed-width leading column shared by the checkbox and the keycap.

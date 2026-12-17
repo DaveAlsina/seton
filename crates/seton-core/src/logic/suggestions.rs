@@ -1,21 +1,45 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::domain::note::{KnownTextContext, TextContextRelationship};
+use crate::logic::contexts::normalize_url;
 
-pub const MAX_SUGGESTIONS: usize = 5;
+pub const MAX_SUGGESTIONS: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestionSection {
+    Clipboard,
+    Related,
+    Frequent,
+    Create,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SuggestionKind {
     Existing,
     Create,
+    ClipboardUrl,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suggestion {
     pub label: String,
     pub kind: SuggestionKind,
+    pub section: SuggestionSection,
     pub score: i64,
     pub use_count: i64,
+    pub related_score: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GhostCompletion {
+    pub full_label: String,
+    pub suffix: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitTarget {
+    Url(String),
+    Tag(String),
 }
 
 /// Ranks shared text contexts for the context composer:
@@ -51,11 +75,18 @@ pub fn rank_text_context_suggestions(
                 .get(&ctx.normalized_label)
                 .copied()
                 .unwrap_or(0);
+            let section = if boost > 0 {
+                SuggestionSection::Related
+            } else {
+                SuggestionSection::Frequent
+            };
             Some(Suggestion {
                 label: ctx.label.clone(),
                 kind: SuggestionKind::Existing,
+                section,
                 score: base_score + boost,
                 use_count: ctx.use_count,
+                related_score: boost,
             })
         })
         .collect();
@@ -71,18 +102,50 @@ pub fn rank_text_context_suggestions(
     ranked
 }
 
-/// Builds the full suggestion belt, appending a `Create` entry when `query` is
-/// non-empty and does not already match an existing or selected label.
-pub fn build_suggestion_belt(
+/// Builds the full suggestion list with optional clipboard URL fast-path,
+/// Related (co-occurrence) and Frequent sections, and a `Create` entry when
+/// `query` is non-empty, not a URL, and not already an existing/selected tag.
+pub fn build_grouped_suggestions(
     query: &str,
     selected_labels: &[String],
+    selected_urls: &[String],
     known_contexts: &[KnownTextContext],
     relationships: &[TextContextRelationship],
+    clipboard_url: Option<&str>,
 ) -> Vec<Suggestion> {
-    let mut items =
-        rank_text_context_suggestions(query, selected_labels, known_contexts, relationships);
-
     let trimmed = query.trim();
+    let mut items = Vec::new();
+
+    if trimmed.is_empty()
+        && let Some(raw_clip) = clipboard_url
+        && let Some(norm_url) = normalize_url(raw_clip)
+    {
+        let already_attached = selected_urls
+            .iter()
+            .any(|u| u.trim().eq_ignore_ascii_case(&norm_url));
+        if !already_attached {
+            items.push(Suggestion {
+                label: norm_url,
+                kind: SuggestionKind::ClipboardUrl,
+                section: SuggestionSection::Clipboard,
+                score: i64::MAX,
+                use_count: 0,
+                related_score: 0,
+            });
+        }
+    }
+
+    if !trimmed.is_empty() && normalize_url(trimmed).is_some() {
+        return items;
+    }
+
+    items.extend(rank_text_context_suggestions(
+        query,
+        selected_labels,
+        known_contexts,
+        relationships,
+    ));
+
     if !trimmed.is_empty() {
         let normalized = trimmed.to_lowercase();
         let already_exists = known_contexts
@@ -96,13 +159,120 @@ pub fn build_suggestion_belt(
             items.push(Suggestion {
                 label: trimmed.to_string(),
                 kind: SuggestionKind::Create,
+                section: SuggestionSection::Create,
                 score: -1,
                 use_count: 0,
+                related_score: 0,
             });
         }
     }
 
     items
+}
+
+/// Backwards-compatible wrapper around `build_grouped_suggestions` without clipboard URLs.
+pub fn build_suggestion_belt(
+    query: &str,
+    selected_labels: &[String],
+    known_contexts: &[KnownTextContext],
+    relationships: &[TextContextRelationship],
+) -> Vec<Suggestion> {
+    build_grouped_suggestions(
+        query,
+        selected_labels,
+        &[],
+        known_contexts,
+        relationships,
+        None,
+    )
+}
+
+/// Computes an inline ghost-text completion suffix for the current query from
+/// the top prefix-matching existing tag (for `Tab` acceptance).
+pub fn inline_ghost_completion(query: &str, suggestions: &[Suggestion]) -> Option<GhostCompletion> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || normalize_url(trimmed).is_some() {
+        return None;
+    }
+    let query_lower = trimmed.to_lowercase();
+    let query_chars = trimmed.chars().count();
+
+    for suggestion in suggestions {
+        if suggestion.kind != SuggestionKind::Existing {
+            continue;
+        }
+        let cand_lower = suggestion.label.to_lowercase();
+        if cand_lower.starts_with(&query_lower) && suggestion.label.chars().count() > query_chars {
+            let suffix: String = suggestion.label.chars().skip(query_chars).collect();
+            if !suffix.is_empty() {
+                return Some(GhostCompletion {
+                    full_label: suggestion.label.clone(),
+                    suffix,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolves what committing the composer should attach:
+/// - Explicit URL input -> `CommitTarget::Url(normalized)`
+/// - If the user explicitly navigated the popover (`explicit_selection = Some(ix)`),
+///   commits that exact suggestion row.
+/// - If `accept_suggestion` is true (`Tab`), accepts the inline ghost completion
+///   or the first suggestion row.
+/// - Otherwise (`Enter` with no arrow navigation), commits the exact typed query
+///   (canonicalizing casing if it exact-matches an existing tag) without hijacking
+///   novel prefixes into longer existing tags.
+pub fn resolve_commit_target(
+    query: &str,
+    suggestions: &[Suggestion],
+    explicit_selection: Option<usize>,
+    accept_suggestion: bool,
+) -> Option<CommitTarget> {
+    let trimmed = query.trim();
+
+    if let Some(url) = normalize_url(trimmed) {
+        return Some(CommitTarget::Url(url));
+    }
+
+    if let Some(ix) = explicit_selection
+        && let Some(selected) = suggestions.get(ix)
+    {
+        return Some(suggestion_to_commit_target(selected));
+    }
+
+    if accept_suggestion {
+        if let Some(ghost) = inline_ghost_completion(trimmed, suggestions) {
+            return Some(CommitTarget::Tag(ghost.full_label));
+        }
+        if let Some(first) = suggestions.first() {
+            return Some(suggestion_to_commit_target(first));
+        }
+    }
+
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(exact) = suggestions
+        .iter()
+        .find(|s| s.kind == SuggestionKind::Existing && s.label.eq_ignore_ascii_case(trimmed))
+    {
+        return Some(CommitTarget::Tag(exact.label.clone()));
+    }
+
+    Some(CommitTarget::Tag(trimmed.to_string()))
+}
+
+fn suggestion_to_commit_target(suggestion: &Suggestion) -> CommitTarget {
+    match suggestion.kind {
+        SuggestionKind::ClipboardUrl => CommitTarget::Url(suggestion.label.clone()),
+        SuggestionKind::Existing | SuggestionKind::Create => {
+            CommitTarget::Tag(suggestion.label.clone())
+        }
+    }
 }
 
 fn build_relationship_boosts(
@@ -209,5 +379,73 @@ mod tests {
         let exact_belt = build_suggestion_belt("Rust", &[], &known, &[]);
         assert_eq!(exact_belt.len(), 1);
         assert_eq!(exact_belt[0].kind, SuggestionKind::Existing);
+    }
+
+    #[test]
+    fn enter_does_not_hijack_novel_prefix_while_tab_accepts_ghost() {
+        let known = vec![ctx("rust-lang", 5)];
+        let belt = build_suggestion_belt("rust", &[], &known, &[]);
+
+        // Enter without arrowing commits the novel tag "rust", not "rust-lang"
+        assert_eq!(
+            resolve_commit_target("rust", &belt, None, false),
+            Some(CommitTarget::Tag("rust".into()))
+        );
+
+        // Ghost completion offers "-lang"
+        assert_eq!(
+            inline_ghost_completion("rust", &belt),
+            Some(GhostCompletion {
+                full_label: "rust-lang".into(),
+                suffix: "-lang".into(),
+            })
+        );
+
+        // Tab accepts the ghost completion "rust-lang"
+        assert_eq!(
+            resolve_commit_target("rust", &belt, None, true),
+            Some(CommitTarget::Tag("rust-lang".into()))
+        );
+
+        // Arrow selection explicitly commits the selected row
+        assert_eq!(
+            resolve_commit_target("rust", &belt, Some(0), false),
+            Some(CommitTarget::Tag("rust-lang".into()))
+        );
+    }
+
+    #[test]
+    fn grouped_suggestions_include_clipboard_url_and_sections() {
+        let known = vec![ctx("cryptography", 3), ctx("number theory", 2), ctx("notes", 10)];
+        let rels = vec![TextContextRelationship {
+            left: "cryptography".into(),
+            right: "number theory".into(),
+            use_count: 4,
+        }];
+
+        let grouped = build_grouped_suggestions(
+            "",
+            &["cryptography".into()],
+            &[],
+            &known,
+            &rels,
+            Some("github.com/cbr4l0k/seton"),
+        );
+
+        assert_eq!(grouped[0].kind, SuggestionKind::ClipboardUrl);
+        assert_eq!(grouped[0].section, SuggestionSection::Clipboard);
+        assert_eq!(grouped[0].label, "https://github.com/cbr4l0k/seton");
+
+        assert_eq!(grouped[1].label, "number theory");
+        assert_eq!(grouped[1].section, SuggestionSection::Related);
+
+        assert_eq!(grouped[2].label, "notes");
+        assert_eq!(grouped[2].section, SuggestionSection::Frequent);
+
+        // Tab on empty query commits the clipboard URL
+        assert_eq!(
+            resolve_commit_target("", &grouped, None, true),
+            Some(CommitTarget::Url("https://github.com/cbr4l0k/seton".into()))
+        );
     }
 }

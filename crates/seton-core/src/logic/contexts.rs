@@ -87,14 +87,16 @@ impl DraftCaptureContext {
     }
 
     /// Parses raw user input into either a URL or Text context.
+    /// Accepts explicit `http://`/`https://` URLs as well as schemeless web
+    /// URLs (e.g. `github.com/foo`, `www.example.com`, `localhost:3000`).
     pub fn from_raw_input(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
-        if is_url(trimmed) {
+        if let Some(url) = normalize_url(trimmed) {
             Some(Self::Url {
-                url: trimmed.to_string(),
+                url,
                 display_label: None,
                 status: Some("pending".into()),
             })
@@ -102,6 +104,23 @@ impl DraftCaptureContext {
             Some(Self::Text {
                 label: trimmed.to_string(),
             })
+        }
+    }
+
+    /// Short human-readable label for status / undo messages.
+    pub fn summary_label(&self) -> String {
+        match self {
+            Self::Text { label } => format!("#{label}"),
+            Self::Url {
+                url,
+                display_label,
+                ..
+            } => display_label
+                .as_deref()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| url_display_host(url)),
+            Self::Image(image) => image.display_name(),
         }
     }
 
@@ -149,8 +168,15 @@ impl DraftCaptureContext {
             Self::Text { label } => CaptureContextInput::Text {
                 text: label.trim().to_string(),
             },
-            Self::Url { url, .. } => CaptureContextInput::Url {
+            Self::Url {
+                url, display_label, ..
+            } => CaptureContextInput::Url {
                 url: url.trim().to_string(),
+                display_label: display_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             },
             Self::Image(DraftImage::Managed { managed_path, .. }) => {
                 CaptureContextInput::ImageManaged {
@@ -173,14 +199,218 @@ impl DraftCaptureContext {
     }
 }
 
-pub fn is_url(value: &str) -> bool {
-    let trimmed = value.trim();
-    if trimmed.contains(char::is_whitespace) {
-        return false;
+/// Common top-level domains accepted without a scheme or path (e.g. `github.com`).
+/// Keeps source filenames like `main.rs` or `notes.md` as plain text tags unless
+/// they include a scheme (`https://gpui.rs`) or a path (`docs.rs/gpui`).
+const COMMON_WEB_TLDS: &[&str] = &[
+    "ai", "app", "au", "blog", "br", "ca", "ch", "cloud", "cn", "co", "com", "de", "dev", "edu",
+    "es", "fi", "fr", "gg", "gov", "in", "info", "io", "it", "jp", "kr", "me", "net", "news",
+    "nl", "no", "org", "page", "se", "site", "tech", "tv", "uk", "wiki", "xyz",
+];
+
+fn is_valid_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn split_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty() {
+        return None;
     }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host, Some(port)))
+    } else {
+        Some((authority, None))
+    }
+}
+
+/// Normalizes an explicit (`http://` / `https://`) or schemeless web URL into
+/// a canonical `http://` or `https://` string.
+///
+/// Returns `None` for non-URLs, unsupported schemes (`ftp://`), whitespace, or
+/// ambiguous bare filenames (`main.rs`, `notes.md`, `v1.2`).
+pub fn normalize_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+
     let lower = trimmed.to_ascii_lowercase();
-    (lower.starts_with("http://") && trimmed.len() > "http://".len())
-        || (lower.starts_with("https://") && trimmed.len() > "https://".len())
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = if lower.starts_with("https://") {
+            &trimmed["https://".len()..]
+        } else {
+            &trimmed["http://".len()..]
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return (!authority.is_empty()).then(|| trimmed.to_string());
+    }
+
+    // Allow Zotero deep links and local document `file://` URLs.
+    if (lower.starts_with("zotero://") && trimmed.len() > "zotero://".len())
+        || (lower.starts_with("file:///") && trimmed.len() > "file:///".len())
+    {
+        return Some(trimmed.to_string());
+    }
+
+    // Reject other explicit schemes like `ftp://`, `mailto:`, `file://`.
+    if trimmed.contains("://") {
+        return None;
+    }
+
+    let (authority, has_suffix) = match trimmed.find(['/', '?', '#']) {
+        Some(ix) => (&trimmed[..ix], true),
+        None => (trimmed, false),
+    };
+
+    let (host, port) = split_host_and_port(authority)?;
+    let host_lower = host.to_ascii_lowercase();
+
+    if host_lower == "localhost" {
+        if port.is_some() || has_suffix {
+            return Some(format!("http://{trimmed}"));
+        }
+        return None;
+    }
+
+    if !host_lower.contains('.') || host_lower.starts_with('.') || host_lower.ends_with('.') {
+        return None;
+    }
+
+    let labels: Vec<&str> = host_lower.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_host_label(l)) {
+        return None;
+    }
+
+    let tld = *labels.last()?;
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+
+    let starts_with_www = labels.first() == Some(&"www") && labels.len() >= 3;
+    let is_common_tld = COMMON_WEB_TLDS.binary_search(&tld).is_ok();
+
+    if starts_with_www || has_suffix || port.is_some() || is_common_tld {
+        Some(format!("https://{trimmed}"))
+    } else {
+        None
+    }
+}
+
+pub fn is_url(value: &str) -> bool {
+    normalize_url(value).is_some()
+}
+
+/// Extracts a concise display host from a URL (stripping scheme, `www.`, and path).
+/// Handles `zotero://` and `file://` deep links cleanly as well.
+pub fn url_display_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("zotero://") {
+        return "Zotero".into();
+    }
+    if let Some(path) = trimmed.strip_prefix("file://") {
+        return Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Local file")
+            .replace("%20", " ");
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or(trimmed);
+    authority.strip_prefix("www.").unwrap_or(authority).to_string()
+}
+
+/// One-way extraction of explicit `http://` / `https://` URLs from note prose
+/// (including Markdown link targets `[label](https://...)`).
+///
+/// Deduplicates case-insensitively while preserving first-seen order.
+pub fn extract_urls_from_prose(body: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &body[i..];
+        let is_scheme = rest.len() > 7
+            && (rest[..7].eq_ignore_ascii_case("http://")
+                || (rest.len() > 8 && rest[..8].eq_ignore_ascii_case("https://")));
+        if !is_scheme {
+            let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+            continue;
+        }
+
+        let start = i;
+        let mut end = start;
+        while end < bytes.len() {
+            let ch = body[end..].chars().next().unwrap();
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+
+        let raw = trim_url_trailing_punctuation(&body[start..end]);
+        if let Some(normalized) = normalize_url(raw) {
+            let key = normalized.to_lowercase();
+            if seen.insert(key) {
+                urls.push(normalized);
+            }
+        }
+        i = end.max(start + 1);
+    }
+
+    urls
+}
+
+fn trim_url_trailing_punctuation(mut s: &str) -> &str {
+    loop {
+        if let Some(stripped) = s.strip_suffix(['.', ',', ';', ':', '!', '?']) {
+            s = stripped;
+            continue;
+        }
+        if let Some(stripped) = s.strip_suffix(')') {
+            let opens = stripped.chars().filter(|&c| c == '(').count();
+            let closes = stripped.chars().filter(|&c| c == ')').count();
+            if closes >= opens {
+                s = stripped;
+                continue;
+            }
+        }
+        if let Some(stripped) = s.strip_suffix(']') {
+            let opens = stripped.chars().filter(|&c| c == '[').count();
+            let closes = stripped.chars().filter(|&c| c == ']').count();
+            if closes >= opens {
+                s = stripped;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+/// Returns URLs found in `body` that are not already attached in `contexts`.
+pub fn unattached_prose_urls(body: &str, contexts: &[DraftCaptureContext]) -> Vec<String> {
+    let attached: std::collections::HashSet<String> = contexts
+        .iter()
+        .filter_map(|c| c.url().map(|u| u.trim().to_lowercase()))
+        .collect();
+    extract_urls_from_prose(body)
+        .into_iter()
+        .filter(|url| !attached.contains(&url.to_lowercase()))
+        .collect()
 }
 
 pub fn normalize_text_label(value: &str) -> Option<(String, String)> {
@@ -240,6 +470,69 @@ mod tests {
         assert!(!is_url("https://example.com with space"));
         assert!(!is_url("ftp://example.com"));
         assert!(!is_url("cryptography"));
+    }
+
+    #[test]
+    fn normalizes_schemeless_urls_without_false_positives() {
+        assert_eq!(
+            normalize_url("github.com/cbr4l0k/seton").as_deref(),
+            Some("https://github.com/cbr4l0k/seton")
+        );
+        assert_eq!(
+            normalize_url("www.example.com").as_deref(),
+            Some("https://www.example.com")
+        );
+        assert_eq!(
+            normalize_url("docs.rs/gpui/latest").as_deref(),
+            Some("https://docs.rs/gpui/latest")
+        );
+        assert_eq!(
+            normalize_url("consensus.app").as_deref(),
+            Some("https://consensus.app")
+        );
+        assert_eq!(
+            normalize_url("localhost:3000/api").as_deref(),
+            Some("http://localhost:3000/api")
+        );
+
+        // Source filenames, version numbers, and plain words remain tags
+        assert_eq!(normalize_url("main.rs"), None);
+        assert_eq!(normalize_url("notes.md"), None);
+        assert_eq!(normalize_url("v1.2"), None);
+        assert_eq!(normalize_url("localhost"), None);
+        assert_eq!(normalize_url("ftp://example.com"), None);
+
+        assert_eq!(
+            DraftCaptureContext::from_raw_input("github.com/foo"),
+            Some(DraftCaptureContext::Url {
+                url: "https://github.com/foo".into(),
+                display_label: None,
+                status: Some("pending".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn extracts_unattached_urls_from_prose() {
+        let body = "Read [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) and https://gpui.rs/. Duplicate: HTTPS://GPUI.RS/";
+        let extracted = extract_urls_from_prose(body);
+        assert_eq!(
+            extracted,
+            vec![
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "https://gpui.rs/",
+            ]
+        );
+
+        let attached = vec![DraftCaptureContext::Url {
+            url: "https://gpui.rs/".into(),
+            display_label: None,
+            status: None,
+        }];
+        assert_eq!(
+            unattached_prose_urls(body, &attached),
+            vec!["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
     }
 
     #[test]

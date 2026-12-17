@@ -24,16 +24,24 @@ actions!(
         CalendarOpenDay,
         ToggleSettings,
         ToggleSidebar,
+        ToggleMargin,
+        SuggestMarginalia,
         TogglePreview,
         CloseOverlay,
         AcceptSuggestion,
         NextSuggestion,
         PrevSuggestion,
+        ComposerBackspace,
+        ToggleStickyContexts,
+        ClearContexts,
+        UndoContextRemoval,
         RailNext,
         RailPrev,
         SearchEscape,
         PasteImage,
         AttachImage,
+        AttachClipboardUrl,
+        AttachActiveContext,
         ClearSelection,
         RefreshFailedUrlTitles,
         RefreshAllUrlTitles,
@@ -48,6 +56,14 @@ actions!(
 #[action(namespace = seton, no_json)]
 pub struct OpenRailSlot {
     pub digit: u8,
+}
+
+/// Promotes the Living Margin ghost tag at 1-based `slot` (`1`–`5`) to a solid
+/// attached tag without moving keyboard focus out of the prose editor.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = seton, no_json)]
+pub struct PromoteGhostTag {
+    pub slot: u8,
 }
 
 /// Default keybindings.
@@ -78,6 +94,30 @@ pub fn bind_default_keys(cx: &mut App) {
         .collect();
     cx.bind_keys(rail_bindings);
 
+    // Promote Living Margin ghost tags without leaving prose: alt-1 … alt-5.
+    let ghost_bindings: Vec<KeyBinding> = (1..=5u8)
+        .flat_map(|slot| {
+            let keys = format!("alt-{slot}");
+            [
+                bind(&keys, PromoteGhostTag { slot }, Some("Workspace"), cx),
+                bind(
+                    &keys,
+                    PromoteGhostTag { slot },
+                    Some("Workspace > Input"),
+                    cx,
+                ),
+                bind(&keys, PromoteGhostTag { slot }, Some("QuickCapture"), cx),
+                bind(
+                    &keys,
+                    PromoteGhostTag { slot },
+                    Some("QuickCapture > Input"),
+                    cx,
+                ),
+            ]
+        })
+        .collect();
+    cx.bind_keys(ghost_bindings);
+
     let bindings = [
         // Global (anywhere inside the window).
         bind("secondary-enter", SaveNote, Some("Workspace"), cx),
@@ -86,11 +126,29 @@ pub fn bind_default_keys(cx: &mut App) {
         bind("secondary-k", FocusSearch, Some("Workspace"), cx),
         bind("secondary-k", FocusSearch, Some("Workspace > Input"), cx),
         bind("secondary-t", FocusContextInput, Some("Workspace"), cx),
+        bind(
+            "secondary-t",
+            FocusContextInput,
+            Some("Workspace > Input"),
+            cx,
+        ),
+        bind("down", NextSuggestion, Some("TagPalette > Input"), cx),
+        bind("up", PrevSuggestion, Some("TagPalette > Input"), cx),
+        bind("escape", CloseOverlay, Some("TagPalette > Input"), cx),
+        bind("secondary-p", ToggleStickyContexts, Some("Workspace"), cx),
+        bind(
+            "secondary-p",
+            ToggleStickyContexts,
+            Some("Workspace > Input"),
+            cx,
+        ),
         bind("secondary-g", ToggleGraph, Some("Workspace"), cx),
         bind("secondary-d", ToggleCalendar, Some("Workspace"), cx),
         bind("secondary-,", ToggleSettings, Some("Workspace"), cx),
         bind("secondary-\\", ToggleSidebar, Some("Workspace"), cx),
         bind("secondary-b", ToggleSidebar, Some("Workspace"), cx),
+        bind("secondary-m", ToggleMargin, Some("Workspace"), cx),
+        bind("secondary-m", ToggleMargin, Some("Workspace > Input"), cx),
         bind("secondary-e", TogglePreview, Some("Workspace"), cx),
         bind("secondary-e", TogglePreview, Some("Workspace > Input"), cx),
         bind("secondary-b", ToggleSidebar, Some("Workspace > Input"), cx),
@@ -102,6 +160,10 @@ pub fn bind_default_keys(cx: &mut App) {
             cx,
         ),
         bind("secondary-shift-i", AttachImage, Some("Workspace"), cx),
+        bind("alt-l", AttachClipboardUrl, Some("Workspace"), cx),
+        bind("alt-l", AttachClipboardUrl, Some("Workspace > Input"), cx),
+        bind("alt-s", SuggestMarginalia, Some("Workspace"), cx),
+        bind("alt-s", SuggestMarginalia, Some("Workspace > Input"), cx),
         bind("escape", CloseOverlay, Some("Workspace"), cx),
         // Editor: paste an image from the clipboard if there is one, else text.
         bind("secondary-v", PasteImage, Some("Editor > Input"), cx),
@@ -130,6 +192,12 @@ pub fn bind_default_keys(cx: &mut App) {
         ),
         bind("down", NextSuggestion, Some("ContextInput > Input"), cx),
         bind("up", PrevSuggestion, Some("ContextInput > Input"), cx),
+        bind(
+            "backspace",
+            ComposerBackspace,
+            Some("ContextInput > Input"),
+            cx,
+        ),
         bind("escape", FocusEditor, Some("ContextInput"), cx),
         // Floating quick-capture overlay bar.
         bind("secondary-enter", CaptureSave, Some("QuickCapture"), cx),
@@ -141,24 +209,14 @@ pub fn bind_default_keys(cx: &mut App) {
         ),
         bind("escape", CaptureDismiss, Some("QuickCapture"), cx),
         bind("escape", CaptureDismiss, Some("QuickCapture > Input"), cx),
-        bind(
-            "secondary-t",
-            FocusContextInput,
-            Some("QuickCapture"),
-            cx,
-        ),
+        bind("secondary-t", FocusContextInput, Some("QuickCapture"), cx),
         bind(
             "secondary-t",
             FocusContextInput,
             Some("QuickCapture > Input"),
             cx,
         ),
-        bind(
-            "secondary-p",
-            CaptureToggleSticky,
-            Some("QuickCapture"),
-            cx,
-        ),
+        bind("secondary-p", CaptureToggleSticky, Some("QuickCapture"), cx),
         bind(
             "secondary-p",
             CaptureToggleSticky,
@@ -169,6 +227,22 @@ pub fn bind_default_keys(cx: &mut App) {
         bind(
             "secondary-shift-i",
             AttachImage,
+            Some("QuickCapture > Input"),
+            cx,
+        ),
+        bind("alt-l", AttachClipboardUrl, Some("QuickCapture"), cx),
+        bind(
+            "alt-l",
+            AttachClipboardUrl,
+            Some("QuickCapture > Input"),
+            cx,
+        ),
+        bind("alt-s", SuggestMarginalia, Some("QuickCapture"), cx),
+        bind("alt-s", SuggestMarginalia, Some("QuickCapture > Input"), cx),
+        bind("alt-c", AttachActiveContext, Some("QuickCapture"), cx),
+        bind(
+            "alt-c",
+            AttachActiveContext,
             Some("QuickCapture > Input"),
             cx,
         ),
@@ -205,6 +279,12 @@ pub fn bind_default_keys(cx: &mut App) {
         bind(
             "up",
             PrevSuggestion,
+            Some("QuickCapture > CaptureContextInput > Input"),
+            cx,
+        ),
+        bind(
+            "backspace",
+            ComposerBackspace,
             Some("QuickCapture > CaptureContextInput > Input"),
             cx,
         ),

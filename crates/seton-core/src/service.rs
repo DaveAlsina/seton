@@ -9,12 +9,18 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::db::repository::{NoteRepository, SaveNoteInput};
 use crate::db::schema::connect;
+use crate::domain::capture_context::CaptureContextInput;
 use crate::domain::note::{
-    DayCounts, DayNotes, EditableTextContext, NoteDetail, NoteSearchResult, RecentNote,
-    TextContextSuggestionData, UrlLabelLookup, WorkspaceBootstrap,
+    DayCounts, DayNotes, EditableTextContext, KnownTextContext, NoteDetail, NoteSearchResult,
+    RecentNote, TextContextSuggestionData, UrlLabelLookup, WorkspaceBootstrap,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::jev::{JevClient, JevConfig, JevEnrichment};
 use crate::logic::calendar::{YearMonth, grid_range, today_in};
+use crate::logic::memory::{
+    NoteRelation, RecallGrade, grade_recall_locally, next_memory_state, split_sentences,
+};
+use crate::logic::resonance::ResonantEcho;
 use crate::paths::AppPaths;
 
 pub const DEFAULT_RECENT_LIMIT: i64 = 12;
@@ -52,6 +58,7 @@ struct CoreInner {
     handle: tokio::runtime::Handle,
     paths: AppPaths,
     repository: NoteRepository,
+    jev_client: Option<JevClient>,
     url_worker_wake: Arc<Notify>,
     url_worker_started: AtomicBool,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
@@ -97,6 +104,13 @@ impl Core {
         let handle = rt.handle().clone();
         let pool = rt.block_on(connect(&paths))?;
         let repository = NoteRepository::new(pool, paths.clone());
+        let jev_client = JevConfig::resolve().and_then(|cfg| match JevClient::new(cfg) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                log::warn!("failed to initialize Jev client: {err}");
+                None
+            }
+        });
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let url_worker_wake = Arc::new(Notify::new());
@@ -108,6 +122,7 @@ impl Core {
                 handle,
                 paths,
                 repository,
+                jev_client,
                 url_worker_wake,
                 url_worker_started: AtomicBool::new(false),
                 event_tx,
@@ -149,6 +164,12 @@ impl Core {
 
     pub fn paths(&self) -> &AppPaths {
         &self.inner.paths
+    }
+
+    /// Returns `true` when TypeSafe Jev (`TYPESAFE_API_KEY` or `JEV_API_KEY`)
+    /// is configured for semantic Marginalia enrichment.
+    pub fn jev_configured(&self) -> bool {
+        self.inner.jev_client.is_some()
     }
 
     /// Gracefully stops the background worker, closes the SQLite pool, and shuts
@@ -218,6 +239,170 @@ impl Core {
         let repo = self.inner.repository.clone();
         self.run_on_tokio(async move { repo.search_notes(&query, DEFAULT_SEARCH_LIMIT).await })
             .await
+    }
+
+    pub async fn find_echoes(
+        &self,
+        body: String,
+        attached_tags: Vec<String>,
+        exclude_note_id: Option<String>,
+        limit: i64,
+    ) -> CoreResult<Vec<ResonantEcho>> {
+        let repo = self.inner.repository.clone();
+        self.run_on_tokio(async move {
+            repo.find_echoes(&body, &attached_tags, exclude_note_id.as_deref(), limit)
+                .await
+        })
+        .await
+    }
+
+    /// Enriches Ghost Tags and Echoes semantically via a single TypeSafe Jev
+    /// `systemone` request. Pulls tags from FTS5-similar notes into Jev's
+    /// priority tag candidates so niche vault tags are always considered, and
+    /// combines local FTS5 echoes with recent notes for conceptual discovery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enrich_marginalia_with_jev(
+        &self,
+        body: String,
+        attached_tags: Vec<String>,
+        dismissed_tags: Vec<String>,
+        exclude_note_id: Option<String>,
+        known_contexts: Vec<KnownTextContext>,
+        local_ghost_labels: Vec<String>,
+        local_echoes: Vec<ResonantEcho>,
+        include_echoes: bool,
+    ) -> CoreResult<JevEnrichment> {
+        let Some(client) = self.inner.jev_client.clone() else {
+            return Ok(JevEnrichment::default());
+        };
+        let repo = self.inner.repository.clone();
+        self.run_on_tokio(async move {
+            // Even when echoes aren't displayed (QuickCapture), pull tags from
+            // FTS5-similar notes so Jev can score niche tags from related notes.
+            let fts_hits = if local_echoes.is_empty() {
+                repo.find_echoes(&body, &attached_tags, exclude_note_id.as_deref(), 5)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                local_echoes.clone()
+            };
+
+            let mut priority_tags: Vec<String> = local_ghost_labels;
+            for hit in &fts_hits {
+                for tag in &hit.tags {
+                    if !priority_tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                        priority_tags.push(tag.clone());
+                    }
+                }
+            }
+
+            let mut candidates = if include_echoes { fts_hits } else { Vec::new() };
+            if include_echoes && candidates.len() < 6 {
+                let recent = repo
+                    .list_recent_echo_candidates(exclude_note_id.as_deref(), 6)
+                    .await
+                    .unwrap_or_default();
+                for echo in recent {
+                    if !candidates.iter().any(|c| c.id == echo.id) {
+                        candidates.push(echo);
+                    }
+                    if candidates.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+            client
+                .score_marginalia(
+                    &body,
+                    &attached_tags,
+                    &dismissed_tags,
+                    &known_contexts,
+                    &priority_tags,
+                    &candidates,
+                )
+                .await
+        })
+        .await
+    }
+
+    /// Grades a recall attempt against the original note's sentences (via Jev
+    /// when configured, or local fallback offline) and updates silent spaced
+    /// memory scheduling in SQLite.
+    pub async fn grade_recall_and_record(
+        &self,
+        note_id: String,
+        attempt: String,
+    ) -> CoreResult<RecallGrade> {
+        let repo = self.inner.repository.clone();
+        let client = self.inner.jev_client.clone();
+        self.run_on_tokio(async move {
+            let note = repo
+                .get_note(&note_id)
+                .await?
+                .ok_or_else(|| CoreError::NotFound(format!("note {note_id} not found")))?;
+            let sentences = split_sentences(&note.body, 6);
+
+            let grade = if attempt.trim().is_empty() {
+                grade_recall_locally("", &sentences)
+            } else if let Some(jev) = client {
+                match jev.grade_recall(&attempt, &sentences).await {
+                    Ok(g) => g,
+                    Err(err) => {
+                        log::warn!("Jev recall grading failed, falling back locally: {err}");
+                        grade_recall_locally(&attempt, &sentences)
+                    }
+                }
+            } else {
+                grade_recall_locally(&attempt, &sentences)
+            };
+
+            let prev = repo.get_note_memory(&note_id).await?;
+            let next = next_memory_state(
+                &note_id,
+                prev.as_ref(),
+                f64::from(grade.overall_pct) / 100.0,
+                Utc::now(),
+            );
+            repo.upsert_note_memory(&next).await?;
+            Ok(grade)
+        })
+        .await
+    }
+
+    /// Saves a one-line reconciliation or cross-domain takeaway as a new note
+    /// and records its link to both source notes in `note_links`.
+    pub async fn save_synthesis_note(
+        &self,
+        body: String,
+        source_a_id: Option<String>,
+        source_b_id: String,
+        relation: NoteRelation,
+        tags: Vec<String>,
+    ) -> CoreResult<NoteDetail> {
+        let repo = self.inner.repository.clone();
+        self.run_on_tokio(async move {
+            let capture_contexts: Vec<CaptureContextInput> = tags
+                .into_iter()
+                .map(|text| CaptureContextInput::Text { text })
+                .collect();
+            let saved = repo
+                .save_note(SaveNoteInput {
+                    note_id: None,
+                    body,
+                    capture_contexts,
+                    request_analysis: false,
+                })
+                .await?;
+            repo.record_note_link(
+                &saved.id,
+                source_a_id.as_deref(),
+                &source_b_id,
+                relation,
+            )
+            .await?;
+            Ok(saved)
+        })
+        .await
     }
 
     pub async fn filter_notes_by_text_contexts(
@@ -298,6 +483,25 @@ impl Core {
                 .await
         })
         .await
+    }
+
+    pub async fn rename_or_merge_text_context(
+        &self,
+        text_context_id: String,
+        next_label: String,
+    ) -> CoreResult<bool> {
+        let repo = self.inner.repository.clone();
+        self.run_on_tokio(async move {
+            repo.rename_or_merge_text_context(&text_context_id, &next_label)
+                .await
+        })
+        .await
+    }
+
+    pub async fn delete_text_context(&self, text_context_id: String) -> CoreResult<()> {
+        let repo = self.inner.repository.clone();
+        self.run_on_tokio(async move { repo.delete_text_context(&text_context_id).await })
+            .await
     }
 
     pub async fn export_notes_markdown_to_file(

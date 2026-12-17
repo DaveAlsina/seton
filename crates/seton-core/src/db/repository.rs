@@ -16,6 +16,8 @@ use crate::domain::note::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::logic::format::preview_text;
+use crate::logic::memory::{MemoryState, NoteRelation, is_note_due_for_recall};
+use crate::logic::resonance::{ResonantEcho, extract_echo_keywords};
 use crate::logic::highlight::{
     HIGHLIGHT_END_STR, HIGHLIGHT_START, HIGHLIGHT_START_STR, parse_highlighted_text,
     strip_highlight_sentinels,
@@ -202,6 +204,7 @@ impl NoteRepository {
                     Some("pending") | Some("failed")
                 )
                 && let Some(url) = persisted.url_value.clone()
+                && (url.starts_with("http://") || url.starts_with("https://"))
             {
                 urls_to_enqueue.insert(url);
             }
@@ -381,6 +384,336 @@ impl NoteRepository {
                 )
             })
             .collect())
+    }
+
+    /// Retrieves up to `limit` past notes that resonate with the user's live
+    /// prose and/or attached tags via FTS5 `OR` matching, excluding
+    /// `exclude_note_id` (the currently edited note).
+    pub async fn find_echoes(
+        &self,
+        body: &str,
+        attached_tags: &[String],
+        exclude_note_id: Option<&str>,
+        limit: i64,
+    ) -> CoreResult<Vec<ResonantEcho>> {
+        let keywords = extract_echo_keywords(body, 6);
+        let mut query_terms: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+
+        for tag in attached_tags {
+            for tok in tag
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| t.len() >= 2)
+            {
+                let low = tok.to_lowercase();
+                if seen.insert(low.clone()) {
+                    query_terms.push(low);
+                }
+            }
+        }
+        for kw in &keywords {
+            if seen.insert(kw.clone()) {
+                query_terms.push(kw.clone());
+            }
+        }
+
+        if query_terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let match_query = query_terms
+            .iter()
+            .take(10)
+            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+
+        let fetch_limit = (limit.max(1) + 2).min(12);
+        let rows = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT
+                notes.id,
+                notes.body,
+                COALESCE(NULLIF(snippet(note_search, 1, '', '', '…', 20), ''), '') AS preview,
+                notes.updated_at
+             FROM note_search
+             JOIN notes ON notes.id = note_search.note_id
+             WHERE note_search MATCH ?
+             ORDER BY bm25(note_search), COALESCE(notes.last_opened_at, notes.updated_at) DESC
+             LIMIT ?",
+        )
+        .bind(&match_query)
+        .bind(fetch_limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let filtered_rows: Vec<(String, String, String, String)> = rows
+            .into_iter()
+            .filter(|(id, _, _, _)| exclude_note_id != Some(id.as_str()))
+            .take(limit.max(0) as usize)
+            .collect();
+
+        if filtered_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let note_ids: Vec<String> = filtered_rows.iter().map(|(id, _, _, _)| id.clone()).collect();
+        let labels_by_note = self.load_note_text_context_labels(&note_ids).await?;
+        let memory_by_note = self.load_note_memories(&note_ids).await?;
+        let source_by_note = self.load_note_primary_source_labels(&note_ids).await?;
+        let now = Utc::now();
+        let attached_lower: HashSet<String> = attached_tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        Ok(filtered_rows
+            .into_iter()
+            .map(|(id, full_body, snippet_preview, updated_at)| {
+                let tags = labels_by_note.get(&id).cloned().unwrap_or_default();
+                let shared_tags: Vec<String> = tags
+                    .iter()
+                    .filter(|t| attached_lower.contains(&t.trim().to_lowercase()))
+                    .cloned()
+                    .collect();
+
+                let body_lower = full_body.to_lowercase();
+                let matched_terms: Vec<String> = keywords
+                    .iter()
+                    .filter(|kw| body_lower.contains(kw.as_str()))
+                    .take(3)
+                    .cloned()
+                    .collect();
+
+                let preview = if snippet_preview.trim().is_empty() {
+                    preview_text(&full_body)
+                } else {
+                    snippet_preview
+                };
+                let body_excerpt = truncate_excerpt(&full_body, 280);
+                let is_due = is_note_due_for_recall(memory_by_note.get(&id), &updated_at, now);
+                let source_label = source_by_note.get(&id).cloned();
+
+                ResonantEcho {
+                    id,
+                    preview,
+                    body_excerpt,
+                    updated_at,
+                    tags,
+                    shared_tags,
+                    matched_terms,
+                    semantic_score: None,
+                    relation: if is_due {
+                        NoteRelation::Recall
+                    } else {
+                        NoteRelation::Related
+                    },
+                    is_due,
+                    relation_note: None,
+                    source_label,
+                }
+            })
+            .collect())
+    }
+
+    /// Loads recent notes (excluding `exclude_note_id`) as fallback candidates
+    /// for semantic Jev echo discovery when lexical FTS5 finds fewer than 6 hits.
+    pub async fn list_recent_echo_candidates(
+        &self,
+        exclude_note_id: Option<&str>,
+        limit: i64,
+    ) -> CoreResult<Vec<ResonantEcho>> {
+        let fetch_limit = (limit.max(1) + 1).min(12);
+        let rows = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT id, body, updated_at
+             FROM notes
+             ORDER BY COALESCE(last_opened_at, updated_at) DESC
+             LIMIT ?",
+        )
+        .bind(fetch_limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let filtered: Vec<(String, String, String)> = rows
+            .into_iter()
+            .filter(|(id, _, _)| exclude_note_id != Some(id.as_str()))
+            .take(limit.max(0) as usize)
+            .collect();
+
+        if filtered.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let note_ids: Vec<String> = filtered.iter().map(|(id, _, _)| id.clone()).collect();
+        let labels_by_note = self.load_note_text_context_labels(&note_ids).await?;
+        let memory_by_note = self.load_note_memories(&note_ids).await?;
+        let source_by_note = self.load_note_primary_source_labels(&note_ids).await?;
+        let now = Utc::now();
+
+        Ok(filtered
+            .into_iter()
+            .map(|(id, body, updated_at)| {
+                let tags = labels_by_note.get(&id).cloned().unwrap_or_default();
+                let is_due = is_note_due_for_recall(memory_by_note.get(&id), &updated_at, now);
+                let source_label = source_by_note.get(&id).cloned();
+                ResonantEcho {
+                    id,
+                    preview: preview_text(&body),
+                    body_excerpt: truncate_excerpt(&body, 280),
+                    updated_at,
+                    tags,
+                    shared_tags: Vec::new(),
+                    matched_terms: Vec::new(),
+                    semantic_score: None,
+                    relation: if is_due {
+                        NoteRelation::Recall
+                    } else {
+                        NoteRelation::Related
+                    },
+                    is_due,
+                    relation_note: None,
+                    source_label,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn get_note_memory(&self, note_id: &str) -> CoreResult<Option<MemoryState>> {
+        let row: Option<(String, f64, f64, i64, Option<String>, String)> = sqlx::query_as(
+            "SELECT note_id, stability_days, difficulty, reps, last_reviewed_at, due_at
+             FROM note_memory
+             WHERE note_id = ?",
+        )
+        .bind(note_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(
+            |(note_id, stability_days, difficulty, reps, last_reviewed_at, due_at)| MemoryState {
+                note_id,
+                stability_days,
+                difficulty,
+                reps,
+                last_reviewed_at,
+                due_at,
+            },
+        ))
+    }
+
+    pub async fn upsert_note_memory(&self, state: &MemoryState) -> CoreResult<()> {
+        sqlx::query(
+            "INSERT INTO note_memory (note_id, stability_days, difficulty, reps, last_reviewed_at, due_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(note_id) DO UPDATE SET
+                 stability_days = excluded.stability_days,
+                 difficulty = excluded.difficulty,
+                 reps = excluded.reps,
+                 last_reviewed_at = excluded.last_reviewed_at,
+                 due_at = excluded.due_at",
+        )
+        .bind(&state.note_id)
+        .bind(state.stability_days)
+        .bind(state.difficulty)
+        .bind(state.reps)
+        .bind(&state.last_reviewed_at)
+        .bind(&state.due_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn record_note_link(
+        &self,
+        synthesis_note_id: &str,
+        source_a_id: Option<&str>,
+        source_b_id: &str,
+        relation: NoteRelation,
+    ) -> CoreResult<()> {
+        sqlx::query(
+            "INSERT INTO note_links (id, synthesis_note_id, source_a_id, source_b_id, relation, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(synthesis_note_id)
+        .bind(source_a_id)
+        .bind(source_b_id)
+        .bind(relation.as_link_str())
+        .bind(now_timestamp())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn load_note_memories(
+        &self,
+        note_ids: &[String],
+    ) -> CoreResult<HashMap<String, MemoryState>> {
+        if note_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT note_id, stability_days, difficulty, reps, last_reviewed_at, due_at
+             FROM note_memory WHERE note_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in note_ids {
+            sep.push_bind(id);
+        }
+        sep.push_unseparated(")");
+
+        let rows: Vec<(String, f64, f64, i64, Option<String>, String)> =
+            qb.build_query_as().fetch_all(&self.pool).await?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(note_id, stability_days, difficulty, reps, last_reviewed_at, due_at)| {
+                    (
+                        note_id.clone(),
+                        MemoryState {
+                            note_id,
+                            stability_days,
+                            difficulty,
+                            reps,
+                            last_reviewed_at,
+                            due_at,
+                        },
+                    )
+                },
+            )
+            .collect())
+    }
+
+    async fn load_note_primary_source_labels(
+        &self,
+        note_ids: &[String],
+    ) -> CoreResult<HashMap<String, String>> {
+        if note_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT note_id, COALESCE(NULLIF(url_label, ''), url_value)
+             FROM capture_contexts
+             WHERE context_type = 'url' AND note_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in note_ids {
+            sep.push_bind(id);
+        }
+        sep.push_unseparated(") ORDER BY created_at ASC");
+
+        let rows: Vec<(String, Option<String>)> =
+            qb.build_query_as().fetch_all(&self.pool).await?;
+
+        let mut map = HashMap::new();
+        for (note_id, label) in rows {
+            if let Some(l) = label
+                && !l.trim().is_empty()
+            {
+                map.entry(note_id).or_insert(l);
+            }
+        }
+        Ok(map)
     }
 
     pub async fn list_notes_by_text_contexts(
@@ -822,6 +1155,118 @@ impl NoteRepository {
         .bind(text_context_id)
         .fetch_all(&mut *tx)
         .await?;
+
+        for (note_id, body) in affected_notes {
+            upsert_note_search_index(&mut tx, &note_id, &body).await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Renames a tag, or merges it cleanly into an existing tag if `next_label`
+    /// already exists (deduplicating per note and updating FTS5).
+    /// Returns `true` when merged into an existing tag, `false` on plain rename.
+    pub async fn rename_or_merge_text_context(
+        &self,
+        text_context_id: &str,
+        next_label: &str,
+    ) -> CoreResult<bool> {
+        let trimmed = next_label.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Invalid(
+                "text context label cannot be empty".into(),
+            ));
+        }
+        let normalized_label = trimmed.to_lowercase();
+        let mut tx = self.pool.begin().await?;
+
+        let existing_target: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, label FROM text_contexts WHERE normalized_label = ? AND id != ?",
+        )
+        .bind(&normalized_label)
+        .bind(text_context_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some((target_id, target_label)) = existing_target {
+            let affected_notes: Vec<(String, String)> = sqlx::query_as(
+                "SELECT DISTINCT notes.id, notes.body
+                 FROM notes
+                 JOIN capture_contexts ON capture_contexts.note_id = notes.id
+                 WHERE capture_contexts.text_context_id = ?",
+            )
+            .bind(text_context_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            // Remove source link on notes that already have the target tag.
+            sqlx::query(
+                "DELETE FROM capture_contexts
+                 WHERE text_context_id = ?
+                   AND note_id IN (
+                       SELECT note_id FROM capture_contexts WHERE text_context_id = ?
+                   )",
+            )
+            .bind(text_context_id)
+            .bind(&target_id)
+            .execute(&mut *tx)
+            .await?;
+
+            // Move remaining references to the target tag.
+            sqlx::query(
+                "UPDATE capture_contexts
+                 SET text_context_id = ?, text_value = ?, updated_at = ?
+                 WHERE text_context_id = ?",
+            )
+            .bind(&target_id)
+            .bind(&target_label)
+            .bind(now_timestamp())
+            .bind(text_context_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query("DELETE FROM text_contexts WHERE id = ?")
+                .bind(text_context_id)
+                .execute(&mut *tx)
+                .await?;
+
+            for (note_id, body) in affected_notes {
+                upsert_note_search_index(&mut tx, &note_id, &body).await?;
+            }
+
+            tx.commit().await?;
+            return Ok(true);
+        }
+
+        drop(tx);
+        self.rename_text_context(text_context_id, trimmed).await?;
+        Ok(false)
+    }
+
+    /// Permanently deletes a tag and detaches it from all notes.
+    pub async fn delete_text_context(&self, text_context_id: &str) -> CoreResult<()> {
+        let mut tx = self.pool.begin().await?;
+
+        let affected_notes: Vec<(String, String)> = sqlx::query_as(
+            "SELECT DISTINCT notes.id, notes.body
+             FROM notes
+             JOIN capture_contexts ON capture_contexts.note_id = notes.id
+             WHERE capture_contexts.text_context_id = ?",
+        )
+        .bind(text_context_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM capture_contexts WHERE text_context_id = ?")
+            .bind(text_context_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM text_contexts WHERE id = ?")
+            .bind(text_context_id)
+            .execute(&mut *tx)
+            .await?;
 
         for (note_id, body) in affected_notes {
             upsert_note_search_index(&mut tx, &note_id, &body).await?;
@@ -1298,6 +1743,15 @@ async fn searchable_tag_text(
         .join(" ||| "))
 }
 
+fn truncate_excerpt(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{}…", prefix.trim_end())
+}
+
 fn build_fts_match_query(query: &str) -> Option<String> {
     let tokens: Vec<String> = query
         .split(|character: char| !character.is_alphanumeric())
@@ -1354,20 +1808,42 @@ async fn persist_capture_context(
             created_at: now.clone(),
             updated_at: now,
         },
-        CaptureContextInput::Url { url } => {
+        CaptureContextInput::Url { url, display_label } => {
             let trimmed_url = url.trim().to_string();
-            let metadata = match find_existing_url_metadata(connection, &trimmed_url).await? {
-                Some(existing)
-                    if matches!(
-                        existing.status,
-                        UrlTitleStatus::Resolved
-                            | UrlTitleStatus::EmptyTitle
-                            | UrlTitleStatus::NonHtml
-                    ) =>
-                {
-                    existing
+            let pre_captured_label = display_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let metadata = if let Some(label) = pre_captured_label {
+                UrlTitleMetadata {
+                    display_label: Some(label),
+                    status: UrlTitleStatus::Resolved,
+                    error: None,
+                    fetched_at: Some(now.clone()),
                 }
-                _ => pending_url_title_metadata(),
+            } else if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://")) {
+                UrlTitleMetadata {
+                    display_label: Some(crate::logic::contexts::url_display_host(&trimmed_url)),
+                    status: UrlTitleStatus::Resolved,
+                    error: None,
+                    fetched_at: Some(now.clone()),
+                }
+            } else {
+                match find_existing_url_metadata(connection, &trimmed_url).await? {
+                    Some(existing)
+                        if matches!(
+                            existing.status,
+                            UrlTitleStatus::Resolved
+                                | UrlTitleStatus::EmptyTitle
+                                | UrlTitleStatus::NonHtml
+                        ) =>
+                    {
+                        existing
+                    }
+                    _ => pending_url_title_metadata(),
+                }
             };
 
             CaptureContext {
@@ -1771,9 +2247,13 @@ fn compute_content_hash(body: &str, capture_contexts: &[CaptureContextInput]) ->
                 hasher.update(b"text:");
                 hasher.update(text.trim().as_bytes());
             }
-            CaptureContextInput::Url { url } => {
+            CaptureContextInput::Url { url, display_label } => {
                 hasher.update(b"url:");
                 hasher.update(url.trim().as_bytes());
+                if let Some(label) = display_label {
+                    hasher.update(b":");
+                    hasher.update(label.trim().as_bytes());
+                }
             }
             CaptureContextInput::ImageFile { source_path } => {
                 hasher.update(b"image-file:");
@@ -1871,6 +2351,7 @@ mod tests {
                     },
                     CaptureContextInput::Url {
                         url: "https://example.com".into(),
+                        display_label: None,
                     },
                 ],
                 request_analysis: false,
@@ -1893,6 +2374,7 @@ mod tests {
                 body: "URL note".into(),
                 capture_contexts: vec![CaptureContextInput::Url {
                     url: "https://example.com/article".into(),
+                    display_label: None,
                 }],
                 request_analysis: false,
             })
@@ -1931,6 +2413,7 @@ mod tests {
             body: "Stuck URL".into(),
             capture_contexts: vec![CaptureContextInput::Url {
                 url: "https://example.com/stuck".into(),
+                display_label: None,
             }],
             request_analysis: false,
         })
@@ -1961,6 +2444,7 @@ mod tests {
             body: "First".into(),
             capture_contexts: vec![CaptureContextInput::Url {
                 url: "https://example.com/article".into(),
+                display_label: None,
             }],
             request_analysis: false,
         })
@@ -1974,6 +2458,7 @@ mod tests {
                 body: "Second".into(),
                 capture_contexts: vec![CaptureContextInput::Url {
                     url: "https://example.com/article".into(),
+                    display_label: None,
                 }],
                 request_analysis: false,
             })
@@ -2005,6 +2490,7 @@ mod tests {
             body: "Failed".into(),
             capture_contexts: vec![CaptureContextInput::Url {
                 url: "https://example.com/failed".into(),
+                display_label: None,
             }],
             request_analysis: false,
         })
@@ -2040,6 +2526,7 @@ mod tests {
             body: "Refresh".into(),
             capture_contexts: vec![CaptureContextInput::Url {
                 url: "https://example.com/refresh".into(),
+                display_label: None,
             }],
             request_analysis: false,
         })
@@ -2140,6 +2627,7 @@ mod tests {
                 body: "Newer note".into(),
                 capture_contexts: vec![CaptureContextInput::Url {
                     url: "https://example.com/newer".into(),
+                    display_label: None,
                 }],
                 request_analysis: false,
             })
@@ -2155,6 +2643,7 @@ mod tests {
                     },
                     CaptureContextInput::Url {
                         url: "https://example.com/older".into(),
+                        display_label: None,
                     },
                 ],
                 request_analysis: false,

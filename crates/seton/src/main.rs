@@ -9,6 +9,7 @@ mod theme;
 use gpui::AppContext;
 use seton_core::{
     Acquired, AppPaths, Core, CoreOptions, IpcRequest, SendOutcome, acquire_instance,
+    detect_active_context,
 };
 
 use crate::actions::bind_default_keys;
@@ -41,7 +42,13 @@ fn main() {
 
     let initial_request = match &command {
         Command::Main => IpcRequest::show_main(),
-        Command::Capture { toggle, prefill } => IpcRequest::capture(*toggle, prefill.clone()),
+        Command::Capture { toggle, prefill } => {
+            let mut prefill = prefill.clone();
+            if prefill.active_context.is_none() {
+                prefill.active_context = detect_active_context();
+            }
+            IpcRequest::capture(*toggle, prefill)
+        }
         Command::Help | Command::Version => unreachable!(),
     };
 
@@ -77,8 +84,8 @@ fn main() {
 
     let ipc_stop = ipc_guard.stop_handle();
     let start_url_worker = matches!(command, Command::Main);
-    let (core, event_rx) =
-        Core::start_with_options(paths, CoreOptions { start_url_worker }).unwrap_or_else(|err| {
+    let (core, event_rx) = Core::start_with_options(paths, CoreOptions { start_url_worker })
+        .unwrap_or_else(|err| {
             eprintln!("failed to initialize Seton core: {err}");
             std::process::exit(1);
         });

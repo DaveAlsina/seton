@@ -7,6 +7,11 @@ pub enum CaptureContextInput {
     },
     Url {
         url: String,
+        /// Optional pre-captured title/metadata (e.g. from the active browser
+        /// tab, MPRIS video/podcast timestamp, Zotero item, or PDF filename).
+        /// When present, persisted immediately as `resolved` without waiting
+        /// for a background HTTP title fetch.
+        display_label: Option<String>,
     },
     ImageFile {
         source_path: String,

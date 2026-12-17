@@ -18,6 +18,8 @@ pub enum LibraryEvent {
     /// Emitted when search hits, filtered notes, recent list, or URL label cache change.
     ResultsChanged,
     ContextRenamed,
+    ContextMerged,
+    ContextDeleted,
     UrlRefreshQueued,
     Error(String),
 }
@@ -320,6 +322,17 @@ impl Library {
         self.set_filter(Vec::new(), cx);
     }
 
+    /// Toggles `label` in the active multi-tag AND filter.
+    pub fn toggle_filter_label(&mut self, label: String, cx: &mut Context<Self>) {
+        let mut next = self.active_filter_labels.clone();
+        if let Some(pos) = next.iter().position(|l| l.eq_ignore_ascii_case(&label)) {
+            next.remove(pos);
+        } else {
+            next.push(label);
+        }
+        self.set_filter(next, cx);
+    }
+
     /// Filters the rail to notes created on `day` (local time); `None` clears.
     pub fn set_day_filter(&mut self, day: Option<NaiveDate>, cx: &mut Context<Self>) {
         if self.day_filter != day {
@@ -381,11 +394,31 @@ impl Library {
     ) {
         let core = CoreHandle::get(cx);
         self.rename_task = Some(cx.spawn(async move |this, cx| {
-            let result = core.rename_text_context(text_context_id, next_label).await;
+            let result = core
+                .rename_or_merge_text_context(text_context_id, next_label)
+                .await;
+            let _ = this.update(cx, |lib, cx| match result {
+                Ok(merged) => {
+                    lib.refresh_metadata(cx);
+                    if merged {
+                        cx.emit(LibraryEvent::ContextMerged);
+                    } else {
+                        cx.emit(LibraryEvent::ContextRenamed);
+                    }
+                }
+                Err(err) => cx.emit(LibraryEvent::Error(err.to_string())),
+            });
+        }));
+    }
+
+    pub fn delete_text_context(&mut self, text_context_id: String, cx: &mut Context<Self>) {
+        let core = CoreHandle::get(cx);
+        self.rename_task = Some(cx.spawn(async move |this, cx| {
+            let result = core.delete_text_context(text_context_id).await;
             let _ = this.update(cx, |lib, cx| match result {
                 Ok(()) => {
                     lib.refresh_metadata(cx);
-                    cx.emit(LibraryEvent::ContextRenamed);
+                    cx.emit(LibraryEvent::ContextDeleted);
                 }
                 Err(err) => cx.emit(LibraryEvent::Error(err.to_string())),
             });

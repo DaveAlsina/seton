@@ -33,6 +33,8 @@ pub struct SetonTheme {
     pub mark_fg: Hsla,
     pub selection: Hsla,
     pub danger: Hsla,
+    /// Low-alpha danger wash for armed (about-to-delete) states.
+    pub danger_soft: Hsla,
     pub ok: Hsla,
 
     // Type
@@ -126,6 +128,7 @@ impl SetonTheme {
                 mark_fg: hex(0xf5e7b8),
                 selection: hexa(0xe2795c3d),
                 danger: hex(0xe8664f),
+                danger_soft: hexa(0xe8664f29),
                 ok: hex(0x8fb48a),
                 prose_font: prose,
                 ui_font: ui,
@@ -152,6 +155,7 @@ impl SetonTheme {
                 mark_fg: hex(0x231f1a),
                 selection: hexa(0xb4452b2e),
                 danger: hex(0xa3301f),
+                danger_soft: hexa(0xa3301f1a),
                 ok: hex(0x4f7a4a),
                 prose_font: prose,
                 ui_font: ui,
@@ -181,6 +185,7 @@ impl SetonTheme {
             mark_fg: Hsla::default(),
             selection: Hsla::default(),
             danger: Hsla::default(),
+            danger_soft: Hsla::default(),
             ok: Hsla::default(),
             prose_font: SharedString::default(),
             ui_font: SharedString::default(),

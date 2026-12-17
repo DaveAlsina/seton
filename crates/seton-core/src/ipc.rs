@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+use crate::active_context::ActiveContext;
+
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +15,8 @@ pub struct CapturePrefill {
     pub text: Option<String>,
     #[serde(default)]
     pub sticky: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_context: Option<ActiveContext>,
 }
 
 impl CapturePrefill {
@@ -21,6 +25,17 @@ impl CapturePrefill {
             && self.urls.is_empty()
             && self.text.as_deref().is_none_or(|t| t.is_empty())
             && self.sticky.is_none()
+            && self.active_context.is_none()
+    }
+
+    /// True when the caller did not pass any explicit CLI prefill flags
+    /// (`--tag`, `--url`, `--text`, `--sticky`). Passive `active_context`
+    /// snapshots do not suppress toggle-to-close behavior.
+    pub fn has_explicit_prefill(&self) -> bool {
+        !self.tags.is_empty()
+            || !self.urls.is_empty()
+            || self.text.as_deref().is_some_and(|t| !t.is_empty())
+            || self.sticky.is_some()
     }
 }
 
@@ -681,6 +696,7 @@ mod tests {
                 urls: vec!["https://example.com".into()],
                 text: Some("hello".into()),
                 sticky: Some(true),
+                active_context: None,
             },
         );
         assert_eq!(client.send(&req).unwrap(), SendOutcome::Delivered);
