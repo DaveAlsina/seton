@@ -96,6 +96,19 @@ impl DraftModel {
         self.loaded_snapshot = None;
     }
 
+    /// Applies post-save in-place behavior: keeps the note open and body text
+    /// untouched (preserving cursor position / trailing whitespace), while
+    /// syncing `editing_note_id`, persisted `contexts`, and `loaded_snapshot`.
+    pub fn apply_saved_note_in_place(&mut self, saved: &NoteDetail) {
+        self.editing_note_id = Some(saved.id.clone());
+        self.contexts = saved
+            .capture_contexts
+            .iter()
+            .filter_map(DraftCaptureContext::from_domain)
+            .collect();
+        self.loaded_snapshot = Some(DraftSnapshot::from_draft(&self.body, &self.contexts));
+    }
+
     /// Mirrors Seton's `attemptSave` decision tree:
     /// - Empty body + any image context -> `Warn`
     /// - Empty body + other contexts -> `ClearEditor`
@@ -103,12 +116,22 @@ impl DraftModel {
     /// - Loaded note unchanged -> `ClearEditor`
     /// - Otherwise -> `Save(SaveNoteInput)`
     pub fn decide_save(&self) -> SaveDecision {
+        self.decide_save_inner(true)
+    }
+
+    /// Same as `decide_save`, except it never closes/clears the editor on an
+    /// unchanged note or empty draft.
+    pub fn decide_save_in_place(&self) -> SaveDecision {
+        self.decide_save_inner(false)
+    }
+
+    fn decide_save_inner(&self, clear_when_done: bool) -> SaveDecision {
         let trimmed_body = self.body.trim();
         if trimmed_body.is_empty() {
             if self.contexts.iter().any(DraftCaptureContext::is_image) {
                 return SaveDecision::Warn("add text before saving image context".into());
             }
-            if !self.contexts.is_empty() {
+            if clear_when_done && !self.contexts.is_empty() {
                 return SaveDecision::ClearEditor;
             }
             return SaveDecision::NoOp;
@@ -117,7 +140,11 @@ impl DraftModel {
         if let Some(snapshot) = &self.loaded_snapshot {
             let current = DraftSnapshot::from_draft(&self.body, &self.contexts);
             if snapshot == &current {
-                return SaveDecision::ClearEditor;
+                return if clear_when_done {
+                    SaveDecision::ClearEditor
+                } else {
+                    SaveDecision::NoOp
+                };
             }
         }
 
@@ -230,5 +257,55 @@ mod tests {
         draft.body = "Hello updated".into();
         assert!(draft.is_dirty());
         assert!(matches!(draft.decide_save(), SaveDecision::Save(_)));
+    }
+
+    #[test]
+    fn save_in_place_does_not_clear_unchanged_or_empty_contexts() {
+        let mut draft = DraftModel {
+            editing_note_id: Some("n1".into()),
+            body: "Hello".into(),
+            contexts: vec![DraftCaptureContext::Text {
+                label: "rust".into(),
+            }],
+            loaded_snapshot: None,
+            request_analysis_after_save: false,
+            sticky_contexts: false,
+        };
+        draft.loaded_snapshot = Some(DraftSnapshot::from_draft(&draft.body, &draft.contexts));
+
+        assert_eq!(draft.decide_save_in_place(), SaveDecision::NoOp);
+
+        draft.body = "Hello updated".into();
+        assert!(matches!(draft.decide_save_in_place(), SaveDecision::Save(_)));
+
+        draft.body.clear();
+        assert_eq!(draft.decide_save_in_place(), SaveDecision::NoOp);
+    }
+
+    #[test]
+    fn apply_saved_note_in_place_keeps_body_and_sets_snapshot() {
+        let mut draft = DraftModel {
+            editing_note_id: None,
+            body: "Draft line\n".into(),
+            contexts: vec![],
+            loaded_snapshot: None,
+            request_analysis_after_save: false,
+            sticky_contexts: false,
+        };
+        let saved = NoteDetail {
+            id: "note-42".into(),
+            body: "Draft line".into(),
+            content_hash: "hash".into(),
+            analysis_status: crate::domain::note::AnalysisStatus::NotRequested,
+            analysis_requested_at: None,
+            last_opened_at: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            capture_contexts: vec![],
+        };
+        draft.apply_saved_note_in_place(&saved);
+        assert_eq!(draft.editing_note_id.as_deref(), Some("note-42"));
+        assert_eq!(draft.body, "Draft line\n");
+        assert!(!draft.is_dirty());
     }
 }

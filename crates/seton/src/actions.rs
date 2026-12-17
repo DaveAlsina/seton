@@ -7,6 +7,8 @@ actions!(
     [
         NewNote,
         SaveNote,
+        SaveNoteInPlace,
+        EnterEditMode,
         DeleteNote,
         FocusSearch,
         FocusEditor,
@@ -122,6 +124,9 @@ pub fn bind_default_keys(cx: &mut App) {
         // Global (anywhere inside the window).
         bind("secondary-enter", SaveNote, Some("Workspace"), cx),
         bind("secondary-enter", SaveNote, Some("Workspace > Input"), cx),
+        bind("secondary-s", SaveNoteInPlace, Some("Workspace"), cx),
+        bind("secondary-s", SaveNoteInPlace, Some("Workspace > Input"), cx),
+        bind("enter", EnterEditMode, Some("Workspace"), cx),
         bind("secondary-n", NewNote, Some("Workspace"), cx),
         bind("secondary-k", FocusSearch, Some("Workspace"), cx),
         bind("secondary-k", FocusSearch, Some("Workspace > Input"), cx),

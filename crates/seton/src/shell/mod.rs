@@ -37,11 +37,11 @@ use crate::actions::{
     AcceptSuggestion, AttachClipboardUrl, AttachImage, CalendarNextDay, CalendarNextMonth,
     CalendarNextWeek, CalendarOpenDay, CalendarPrevDay, CalendarPrevMonth, CalendarPrevWeek,
     CalendarToday, ClearContexts, ClearSelection, CloseOverlay, ComposerBackspace, DeleteNote,
-    ExportSelection, FocusContextInput, FocusEditor, FocusSearch, NewNote, NextSuggestion,
-    OpenRailSlot, PasteImage, PrevSuggestion, PromoteGhostTag, RailNext, RailPrev,
-    RefreshAllUrlTitles, RefreshFailedUrlTitles, SaveNote, SearchEscape, SuggestMarginalia,
-    ToggleCalendar, ToggleGraph, ToggleMargin, TogglePreview, ToggleSettings, ToggleSidebar,
-    ToggleStickyContexts, UndoContextRemoval,
+    EnterEditMode, ExportSelection, FocusContextInput, FocusEditor, FocusSearch, NewNote,
+    NextSuggestion, OpenRailSlot, PasteImage, PrevSuggestion, PromoteGhostTag, RailNext, RailPrev,
+    RefreshAllUrlTitles, RefreshFailedUrlTitles, SaveNote, SaveNoteInPlace, SearchEscape,
+    SuggestMarginalia, ToggleCalendar, ToggleGraph, ToggleMargin, TogglePreview, ToggleSettings,
+    ToggleSidebar, ToggleStickyContexts, UndoContextRemoval,
 };
 use crate::state::draft::DraftEvent;
 use crate::state::workspace::{ActivePane, Workspace};
@@ -1008,6 +1008,43 @@ impl SetonShell {
         self.draft(cx).update(cx, |d, cx| d.save(cx));
     }
 
+    fn on_save_in_place(
+        &mut self,
+        _: &SaveNoteInPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.context_input.read(cx).value().trim().is_empty() {
+            self.commit_composer(false, window, cx);
+        }
+        let already_clean = self.draft(cx).update(cx, |d, cx| d.save_in_place(cx));
+        if already_clean {
+            self.flash_saved(cx);
+        }
+    }
+
+    fn on_enter_edit_mode(
+        &mut self,
+        _: &EnterEditMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preview
+            || self.workspace.read(cx).active_pane != ActivePane::Editor
+            || self.settings_open
+            || self.tag_palette_open
+            || self.comparing_echo.is_some()
+            || self.active_recall_id.is_some()
+            || self.sidebar_tag_renaming.is_some()
+            || self.search_input.focus_handle(cx).is_focused(window)
+            || self.context_input.focus_handle(cx).is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        self.set_preview(false, window, cx);
+    }
+
     fn on_new(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_delete = None;
         self.draft(cx).update(cx, |d, cx| d.new_note(cx));
@@ -1751,6 +1788,8 @@ impl Render for SetonShell {
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_save))
+            .on_action(cx.listener(Self::on_save_in_place))
+            .on_action(cx.listener(Self::on_enter_edit_mode))
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_focus_search))

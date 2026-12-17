@@ -904,8 +904,19 @@ impl Draft {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
+        self.save_with_reset(true, cx);
+    }
+
+    /// Saves the current draft without closing/clearing the editor.
+    /// Returns `true` if the note was already cleanly saved (no-op) so the
+    /// caller can still show a quiet "saved" confirmation.
+    pub fn save_in_place(&mut self, cx: &mut Context<Self>) -> bool {
+        self.save_with_reset(false, cx)
+    }
+
+    fn save_with_reset(&mut self, reset_after_save: bool, cx: &mut Context<Self>) -> bool {
         if self.saving {
-            return;
+            return false;
         }
 
         // Commit any uncommitted tag/URL sitting in the composer so Save never
@@ -915,8 +926,16 @@ impl Draft {
             self.add_raw_context(&pending, cx);
         }
 
-        match self.model.decide_save() {
-            SaveDecision::NoOp => {}
+        let decision = if reset_after_save {
+            self.model.decide_save()
+        } else {
+            self.model.decide_save_in_place()
+        };
+
+        match decision {
+            SaveDecision::NoOp => {
+                !reset_after_save && !self.model.body.trim().is_empty()
+            }
             SaveDecision::ClearEditor => {
                 self.model.clear_all();
                 self.context_input_draft.clear();
@@ -925,9 +944,11 @@ impl Draft {
                 self.last_removed = None;
                 cx.emit(DraftEvent::Cleared);
                 cx.notify();
+                false
             }
             SaveDecision::Warn(message) => {
                 cx.emit(DraftEvent::Warning(message));
+                false
             }
             SaveDecision::Save(input) => {
                 let core = CoreHandle::get(cx);
@@ -941,7 +962,8 @@ impl Draft {
                         draft.saving = false;
                         match result {
                             Ok(saved) => {
-                                let reset_editor = draft.generation == save_gen;
+                                let same_draft = draft.generation == save_gen;
+                                let reset_editor = reset_after_save && same_draft;
                                 if reset_editor {
                                     draft.model.apply_saved_note(&saved);
                                     draft.context_input_draft.clear();
@@ -954,6 +976,23 @@ impl Draft {
                                     draft.resonance_generation =
                                         draft.resonance_generation.wrapping_add(1);
                                     draft.generation = draft.generation.wrapping_add(1);
+                                } else if !reset_after_save && same_draft {
+                                    draft.model.apply_saved_note_in_place(&saved);
+                                    draft.context_input_draft.clear();
+                                    draft.active_suggestion_index = None;
+                                    draft.backspace_armed = false;
+                                    draft.last_removed = None;
+                                    let attached: std::collections::HashSet<String> = draft
+                                        .model
+                                        .contexts
+                                        .iter()
+                                        .filter_map(|c| {
+                                            c.text_label().map(|l| l.trim().to_lowercase())
+                                        })
+                                        .collect();
+                                    draft
+                                        .ghost_tags
+                                        .retain(|g| !attached.contains(&g.label.to_lowercase()));
                                 }
                                 cx.emit(DraftEvent::Saved {
                                     note: saved,
@@ -967,6 +1006,7 @@ impl Draft {
                         cx.notify();
                     });
                 }));
+                false
             }
         }
     }
