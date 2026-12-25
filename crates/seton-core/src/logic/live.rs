@@ -14,7 +14,8 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::markup::{
-    BlockStyle, Doc, InlineStyle, Line, MarkupEdit, Span, is_word_char, lines, toggle_block,
+    Atom, AtomKind, BlockStyle, Doc, InlineStyle, Line, MarkupEdit, Span, is_word_char, lines,
+    toggle_block,
 };
 
 /// What a stretch of source is drawn as.
@@ -33,13 +34,25 @@ pub enum Token {
         indent: usize,
         done: bool,
     },
+    /// Inline code, an equation or an image, by its content.
+    Code(String),
+    Math(String),
+    Image(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Inline(InlineStyle),
     Heading(u8),
+    Link,
+    /// Code too long to draw as one unit.
+    Code,
+    /// Source shown while the caret is in it: `](https://…)`.
+    Symbol,
 }
+
+/// Longer code could not wrap as a unit.
+const MAX_UNIT: usize = 48;
 
 /// How the note looks right now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -185,9 +198,13 @@ impl LiveDoc {
     }
 
     /// `selection` splits what is drawn, so the caret can always stand where
-    /// it is.
-    pub fn view(&self, selection: Option<Range<usize>>) -> View {
+    /// it is. With `focused`, links, code and equations it touches show their
+    /// source, to be edited.
+    pub fn view(&self, selection: Range<usize>, focused: bool) -> View {
         let mut view = View::default();
+        for atom in &self.doc.atoms {
+            self.view_atom(atom, &selection, focused, &mut view);
+        }
         for range in &self.hidden {
             view.tokens.push((range.clone(), Token::Hidden));
         }
@@ -245,8 +262,49 @@ impl LiveDoc {
             }
         }
         view.tokens.sort_by_key(|(range, _)| range.start);
-        view.tokens = join_hidden(view.tokens, selection);
+        view.tokens = join_hidden(view.tokens, &selection);
         view
+    }
+
+    fn view_atom(&self, atom: &Atom, selection: &Range<usize>, focused: bool, view: &mut View) {
+        let (outer, inner) = (&atom.outer, &atom.inner);
+        let within = |at: usize| outer.start < at && at < outer.end;
+        let open = (focused && selection.start <= outer.end && outer.start <= selection.end)
+            || within(selection.start)
+            || within(selection.end);
+        let edges = [outer.start..inner.start, inner.end..outer.end];
+        match &atom.kind {
+            AtomKind::Link(_) | AtomKind::Escape => {
+                if matches!(atom.kind, AtomKind::Link(_)) {
+                    view.styles.push((inner.clone(), Style::Link));
+                }
+                for edge in edges.into_iter().filter(|e| !e.is_empty()) {
+                    if open {
+                        view.styles.push((edge, Style::Symbol));
+                    } else {
+                        view.tokens.push((edge, Token::Hidden));
+                    }
+                }
+            }
+            AtomKind::Code(code) if code.chars().count() > MAX_UNIT || code.contains('\n') => {
+                view.styles.push((outer.clone(), Style::Code));
+            }
+            AtomKind::Code(_) if open => view.styles.push((outer.clone(), Style::Code)),
+            AtomKind::Math(_) | AtomKind::Image(_) if open => {
+                view.styles.push((outer.clone(), Style::Symbol))
+            }
+            AtomKind::Code(code) => view.tokens.push((outer.clone(), Token::Code(code.clone()))),
+            AtomKind::Math(text) => view.tokens.push((outer.clone(), Token::Math(text.clone()))),
+            AtomKind::Image(alt) => view.tokens.push((outer.clone(), Token::Image(alt.clone()))),
+        }
+    }
+
+    /// The address of the link at `offset`.
+    pub fn link_at(&self, offset: usize) -> Option<&str> {
+        self.doc.atoms.iter().find_map(|atom| match &atom.kind {
+            AtomKind::Link(url) if atom.outer.contains(&offset) => Some(url.as_str()),
+            _ => None,
+        })
     }
 
     // ── positions ───────────────────────────────────────────────────────
@@ -1031,13 +1089,9 @@ fn overlaps_or_inside(inner: &Range<usize>, cut: &[Range<usize>]) -> bool {
 /// Neighbouring hidden symbols become one, except where the selection ends.
 fn join_hidden(
     tokens: Vec<(Range<usize>, Token)>,
-    selection: Option<Range<usize>>,
+    selection: &Range<usize>,
 ) -> Vec<(Range<usize>, Token)> {
-    let is_stop = |at: usize| {
-        selection
-            .as_ref()
-            .is_some_and(|s| s.start == at || s.end == at)
-    };
+    let is_stop = |at: usize| selection.start == at || selection.end == at;
     let mut out: Vec<(Range<usize>, Token)> = Vec::with_capacity(tokens.len());
     for (range, token) in tokens {
         match out.last_mut() {
@@ -1175,7 +1229,7 @@ mod tests {
         };
         let mut out = String::new();
         let mut at = 0;
-        for (range, token) in doc.view(Some(sel)).tokens {
+        for (range, token) in doc.view(sel, marked.contains('|')).tokens {
             out.push_str(&doc.body()[at..range.start]);
             match token {
                 Token::Hidden => {}
@@ -1184,6 +1238,9 @@ mod tests {
                     out.push_str(&format!("{}{number}) ", " ".repeat(indent)))
                 }
                 Token::Todo { done, .. } => out.push_str(if done { "☑ " } else { "☐ " }),
+                Token::Code(text) => out.push_str(&format!("⟨{text}⟩")),
+                Token::Math(text) => out.push_str(&format!("∫{text}∫")),
+                Token::Image(text) => out.push_str(&format!("▣{text}")),
             }
             at = range.end;
         }
@@ -1207,6 +1264,27 @@ mod tests {
         assert_eq!(seen("a **b |**"), "a b ");
         assert_eq!(seen("a ***b |***"), "a b ");
         assert_eq!(seen("a **| b**"), "a  b");
+    }
+
+    #[test]
+    fn links_code_and_equations_open_under_the_caret() {
+        assert_eq!(seen("ve [la **web**](http://x.y) ya"), "ve la web ya");
+        assert_eq!(seen("ve [la w|eb](http://x.y)"), "ve [la web](http://x.y)");
+        assert_eq!(
+            seen("ve [la web](http://x.y)| ya"),
+            "ve [la web](http://x.y) ya"
+        );
+        assert_eq!(seen("| ve [la web](http://x.y)"), " ve la web");
+        assert_eq!(seen("usa `let x` ya"), "usa ⟨let x⟩ ya");
+        assert_eq!(seen("usa `let| x` ya"), "usa `let x` ya");
+        assert_eq!(seen("sea $x^2$ y \\(\\alpha\\)"), "sea ∫x²∫ y ∫α∫");
+        assert_eq!(seen("$a*b*c$ **d**"), "∫a∗b∗c∫ d");
+        assert_eq!(seen("de $5 a **$6** o $7"), "de $5 a $6 o $7");
+        assert_eq!(seen("![mapa](m.png)"), "▣mapa");
+        assert_eq!(seen("2 \\* 3 \\* 4"), "2 * 3 * 4");
+        assert_eq!(seen("<https://x.y> https://z.w"), "https://x.y https://z.w");
+        let doc = LiveDoc::parse("ve [la web](http://x.y)", None);
+        assert_eq!((doc.link_at(1), doc.link_at(6)), (None, Some("http://x.y")));
     }
 
     #[test]
@@ -1445,7 +1523,7 @@ mod tests {
             let doc = LiveDoc::parse(body, Some(caret));
             let mut left = String::new();
             let mut at = 0;
-            for (range, _) in doc.view(None).tokens {
+            for (range, _) in doc.view(0..0, false).tokens {
                 left.push_str(&body[at..range.start]);
                 at = range.end;
             }
