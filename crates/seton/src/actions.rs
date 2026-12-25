@@ -50,6 +50,13 @@ actions!(
         CaptureSave,
         CaptureDismiss,
         CaptureToggleSticky,
+        ToggleBold,
+        ToggleItalic,
+        ToggleStrikethrough,
+        ToggleUnderline,
+        ToggleQuote,
+        ToggleBulletList,
+        ToggleNumberedList,
     ]
 );
 
@@ -295,4 +302,24 @@ pub fn bind_default_keys(cx: &mut App) {
         ),
     ];
     cx.bind_keys(bindings);
+
+    // Markdown formatting, only while writing in a note body. Registered last
+    // so Ctrl+B wins over the sidebar toggle there. Letters rather than
+    // Shift+digits: those arrive as a different symbol on each keyboard layout.
+    let formatting: Vec<KeyBinding> = ["Editor > Input", "QuickCapture > CaptureBody > Input"]
+        .into_iter()
+        .flat_map(|body| {
+            let body = Some(body);
+            [
+                bind("secondary-b", ToggleBold, body, cx),
+                bind("secondary-i", ToggleItalic, body, cx),
+                bind("secondary-u", ToggleUnderline, body, cx),
+                bind("secondary-shift-x", ToggleStrikethrough, body, cx),
+                bind("secondary-shift-b", ToggleQuote, body, cx),
+                bind("secondary-shift-l", ToggleBulletList, body, cx),
+                bind("secondary-shift-o", ToggleNumberedList, body, cx),
+            ]
+        })
+        .collect();
+    cx.bind_keys(formatting);
 }

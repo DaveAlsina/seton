@@ -348,7 +348,7 @@ impl SetonShell {
                             this.on_toggle_sidebar(&crate::actions::ToggleSidebar, window, cx);
                         })),
                 )
-                .child(kbd(&t, shortcut("B")))
+                .child(kbd(&t, shortcut("\\")))
         };
 
         let filter_strip = if filter.is_empty() {

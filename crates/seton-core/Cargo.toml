@@ -9,6 +9,7 @@ chrono.workspace = true
 dirs.workspace = true
 latex-rust.workspace = true
 log.workspace = true
+markdown.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -54,6 +54,7 @@ When redesigning the UI, **primarily replace `crates/seton/src/shell/` and `crat
 - `mod.rs` — `SetonShell` root view: input buffers, state subscriptions, action handlers, toast.
 - `sidebar.rs` — index rail: wordmark, search, recent / tag-filtered / day-filtered / FTS results, selection + export.
 - `editor.rs` — writing column, status line, context dock (tags, links, image thumbnails, suggestion belt).
+- `formatting.rs` — keyboard-only Markdown formatting (bold, lists, quotes…) for the main editor and quick capture; the text logic is `seton-core/src/logic/markup.rs`.
 - `graph.rs` — concept map (ringed co-occurrence layout on a canvas) + explorer panel driving the AND-filter.
 - `calendar.rs` — month grid (ink-dot density per day, prev/next/Today) driving the rail's day filter.
 - `settings.rs` — settings drawer (analysis toggle, URL title refresh, tag rename, shortcuts, vault path).

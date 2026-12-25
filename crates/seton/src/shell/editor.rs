@@ -17,6 +17,7 @@ use seton_core::logic::format::format_history_timestamp;
 use seton_core::logic::memory::{NoteRelation, RecallGrade};
 use seton_core::logic::resonance::{GhostReason, GhostTag, ResonantEcho};
 
+use super::formatting::with_formatting;
 use super::widgets::{
     ChipAction, ChipLook, PopoverOptions, alt_key, chip_body, chip_button, chip_divider,
     context_chip, ghost_button, ghost_tag_pill, jev_status, kbd, meta, mod_key, primary_button,
@@ -245,8 +246,7 @@ impl SetonShell {
         // ── prose ───────────────────────────────────────────────────────
         let body = self.draft(cx).read(cx).body().to_string();
         let body_empty = body.trim().is_empty();
-        let prose = div()
-            .key_context("Editor")
+        let prose = with_formatting(div().key_context("Editor"), &self.editor_input)
             .relative()
             .flex_1()
             .min_h_0()

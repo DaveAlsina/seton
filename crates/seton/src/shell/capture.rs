@@ -33,6 +33,7 @@ use crate::actions::{
     CaptureSave, CaptureToggleSticky, ComposerBackspace, FocusContextInput, NextSuggestion,
     PasteImage, PrevSuggestion, PromoteGhostTag, SuggestMarginalia,
 };
+use crate::shell::formatting::with_formatting;
 use crate::shell::widgets::{
     ChipAction, ChipLook, PopoverOptions, above, alt_key, chip_body, chip_button, context_chip,
     ghost_tag_pill, jev_status, kbd, meta, mod_key, quote_block, semantic_cue, shortcut,
@@ -290,7 +291,7 @@ impl CaptureView {
 
     /// Required key-context wrapper for the body input (`CaptureBody`).
     fn body_slot(&self) -> Div {
-        div().key_context("CaptureBody")
+        with_formatting(div().key_context("CaptureBody"), &self.body_input)
     }
 
     /// Required key-context wrapper for the tag/URL composer (`CaptureContextInput`).

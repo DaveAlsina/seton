@@ -10,6 +10,7 @@
 mod calendar;
 pub mod capture;
 mod editor;
+mod formatting;
 mod graph;
 mod map;
 mod preview;

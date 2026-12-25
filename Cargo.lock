@@ -5740,6 +5740,7 @@ dependencies = [
  "dirs",
  "latex-rust",
  "log",
+ "markdown",
  "reqwest",
  "serde",
  "serde_json",
