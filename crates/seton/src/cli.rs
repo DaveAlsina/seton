@@ -206,6 +206,7 @@ mod tests {
                     urls: vec!["https://example.com".into()],
                     text: Some("quick thought".into()),
                     sticky: Some(true),
+                    active_context: None,
                 },
             }
         );

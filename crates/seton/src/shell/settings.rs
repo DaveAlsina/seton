@@ -154,7 +154,7 @@ impl SetonShell {
             )
             .children(tag_rows);
 
-        let groups: [(&str, Vec<(&str, String)>); 3] = [
+        let groups: [(&str, Vec<(&str, String)>); 4] = [
             (
                 "Writing",
                 vec![
@@ -167,6 +167,18 @@ impl SetonShell {
                 ],
             ),
             (
+                "Formatting",
+                vec![
+                    ("Bold", shortcut("B")),
+                    ("Italic", shortcut("I")),
+                    ("Underline", shortcut("U")),
+                    ("Strikethrough", shortcut("Shift+X")),
+                    ("Quote", shortcut("Shift+B")),
+                    ("Bulleted list", shortcut("Shift+L")),
+                    ("Numbered list", shortcut("Shift+O")),
+                ],
+            ),
+            (
                 "Notes rail",
                 vec![
                     ("Open note 1–10 (hold to see)", shortcut("1…0")),
@@ -175,7 +187,7 @@ impl SetonShell {
                     ("Open highlighted note", "↵".into()),
                     ("Clear search, then back", "Esc".into()),
                     ("Clear day or tag filter", "Esc".into()),
-                    ("Show / hide notes", shortcut("B")),
+                    ("Show / hide notes", shortcut("\\")),
                 ],
             ),
             (

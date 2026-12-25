@@ -134,9 +134,24 @@ seton --help           # Show all CLI flags
 | `Ctrl/⌘ + K` | Search notes |
 | `Ctrl/⌘ + T` | Add tag or URL context |
 | `Ctrl/⌘ + E` | Toggle Markdown read mode (`Enter` to edit) |
+| `Ctrl/⌘ + \` | Show / hide the notes rail |
 | `Ctrl/⌘ + G` | Toggle concept graph |
 | `Ctrl/⌘ + D` | Toggle calendar |
 | `Ctrl/⌘ + ,` | Open settings |
+
+### Formatting Shortcuts
+
+These work while writing, on the selection or on the word (or line) at the caret. Press again to undo the format. They write plain Markdown, rendered in read mode.
+
+| Shortcut | Format | Written as |
+| --- | --- | --- |
+| `Ctrl/⌘ + B` | Bold | `**text**` |
+| `Ctrl/⌘ + I` | Italic | `*text*` |
+| `Ctrl/⌘ + U` | Underline | `<u>text</u>` |
+| `Ctrl/⌘ + Shift + X` | Strikethrough | `~~text~~` |
+| `Ctrl/⌘ + Shift + B` | Quote | `> text` |
+| `Ctrl/⌘ + Shift + L` | Bulleted list | `- text` |
+| `Ctrl/⌘ + Shift + O` | Numbered list | `1. text` |
 
 ### Data Directory
 
