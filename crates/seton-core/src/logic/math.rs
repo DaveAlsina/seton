@@ -43,8 +43,7 @@ pub fn split_display_math(body: &str) -> Vec<MathSegment> {
             continue;
         }
 
-        if at_line_start
-            && let Some((fence_ch, fence_len, line_end)) = detect_fence_open(bytes, i)
+        if at_line_start && let Some((fence_ch, fence_len, line_end)) = detect_fence_open(bytes, i)
         {
             md_buf.push_str(&body[i..line_end]);
             fence = Some((fence_ch, fence_len));
@@ -156,8 +155,7 @@ pub fn inline_math_to_unicode(markdown: &str) -> String {
             continue;
         }
 
-        if at_line_start
-            && let Some((fence_ch, fence_len, line_end)) = detect_fence_open(bytes, i)
+        if at_line_start && let Some((fence_ch, fence_len, line_end)) = detect_fence_open(bytes, i)
         {
             out.push_str(&markdown[i..line_end]);
             fence = Some((fence_ch, fence_len));
@@ -310,6 +308,83 @@ pub fn render_display_math_svg(tex: &str, opts: &MathSvgOptions) -> Result<Vec<u
     Ok(adjusted.into_bytes())
 }
 
+/// An equation in a note's source, delimiters included in `range`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MathSpan {
+    pub range: std::ops::Range<usize>,
+    /// TeX source without delimiters.
+    pub tex: String,
+    /// Set on its own line (`$$…$$`, `\\[…\\]`) rather than in the text.
+    pub display: bool,
+}
+
+/// Finds the equations in a note, skipping code. Amounts such as `$5 and $6`
+/// are not equations.
+pub fn math_spans(body: &str) -> Vec<MathSpan> {
+    let bytes = body.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    let mut fence: Option<(u8, usize)> = None;
+    while i < bytes.len() {
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if let Some((ch, len)) = fence {
+            if detect_fence_close(bytes, i, ch, len).is_some() {
+                fence = None;
+            }
+            i = line_end_after(bytes, i);
+            continue;
+        }
+        if at_line_start && let Some((ch, len, line_end)) = detect_fence_open(bytes, i) {
+            fence = Some((ch, len));
+            i = line_end;
+            continue;
+        }
+        let rest = &body[i..];
+        if bytes[i] == b'`' {
+            let ticks = count_byte_run(bytes, i, b'`');
+            i = scan_inline_code_span(bytes, i, ticks).unwrap_or(i + ticks);
+            continue;
+        }
+        // (length of the opening delimiter, where the closing one starts, display)
+        let found = if rest.starts_with("$$") {
+            find_closing_double_dollar(bytes, i + 2).map(|close| (2, close, true))
+        } else if rest.starts_with("\\[") {
+            find_closing_bracket_math(bytes, i + 2).map(|close| (2, close, true))
+        } else if rest.starts_with("\\(") {
+            find_closing_paren_math(bytes, i + 2).map(|close| (2, close, false))
+        } else if rest.starts_with('$') {
+            find_closing_inline_dollar(body, i).map(|close| (1, close, false))
+        } else {
+            None
+        };
+        if let Some((open, close, display)) = found
+            && !body[i + open..close].trim().is_empty()
+        {
+            let end = close + open;
+            spans.push(MathSpan {
+                range: i..end,
+                tex: body[i + open..close].trim().to_string(),
+                display,
+            });
+            i = end;
+            continue;
+        }
+        i += match bytes[i] {
+            b'$' => count_byte_run(bytes, i, b'$'),
+            // An escaped character stands for itself.
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => 2,
+            _ => rest.chars().next().map_or(1, char::len_utf8),
+        };
+    }
+    spans
+}
+
+/// Inline TeX as readable Unicode, when there is a reading for it.
+pub fn inline_tex(tex: &str) -> Option<String> {
+    let text = tex_to_unicode(tex);
+    (!text.is_empty()).then_some(text)
+}
+
 fn math_font() -> Result<&'static MathFont, CoreError> {
     static FONT: OnceLock<Result<MathFont, String>> = OnceLock::new();
     match FONT.get_or_init(|| MathFont::stix_two_math().map_err(|err| err.to_string())) {
@@ -334,7 +409,9 @@ fn rewrite_svg_root_px(
         return Err(CoreError::Math("renderer output missing <svg> root".into()));
     };
     let Some(rel_end) = svg[svg_start..].find('>') else {
-        return Err(CoreError::Math("renderer output has malformed <svg> tag".into()));
+        return Err(CoreError::Math(
+            "renderer output has malformed <svg> tag".into(),
+        ));
     };
     let svg_end = svg_start + rel_end + 1;
 
@@ -797,8 +874,8 @@ fn parse_command(chars: &[char], pos: &mut usize, depth: usize) -> String {
             }
             String::new()
         }
-        "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr" | "biggl"
-        | "biggr" | "Biggl" | "Biggr" | "displaystyle" | "textstyle" | "scriptstyle"
+        "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr" | "Bigl" | "Bigr" | "biggl" | "biggr"
+        | "Biggl" | "Biggr" | "displaystyle" | "textstyle" | "scriptstyle"
         | "scriptscriptstyle" | "limits" | "nolimits" => String::new(),
         "quad" => " ".into(),
         "qquad" => "  ".into(),

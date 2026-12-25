@@ -5,12 +5,14 @@
 //! [`MarkupEdit`], so the UI applies a single replacement and undo takes a
 //! single step. Offsets are UTF-8 byte offsets.
 //!
-//! Inline styles are located with the same Markdown parser read mode uses, so
-//! what a shortcut considers "already bold" is what read mode shows as bold.
+//! Styles are located with a Markdown parser, the same one [`super::live`]
+//! shows the note with, so "already bold" means what looks bold.
 
 use std::ops::Range;
 
 use markdown::{ParseOptions, mdast::Node};
+
+use super::math::{inline_tex, math_spans};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InlineStyle {
@@ -228,11 +230,32 @@ impl Span {
     }
 }
 
+/// An inline construct drawn as a unit, or a link around its label.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Atom {
+    pub(super) outer: Range<usize>,
+    /// A link's label; empty for the rest.
+    pub(super) inner: Range<usize>,
+    pub(super) kind: AtomKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum AtomKind {
+    Link(String),
+    Code(String),
+    Math(String),
+    Image(String),
+    /// A backslash before punctuation; `inner` is the punctuation.
+    Escape,
+}
+
 #[derive(Default)]
 pub(super) struct Doc {
     pub(super) spans: Vec<Span>,
     /// Inline content of each paragraph, heading and table cell.
     pub(super) leaves: Vec<Range<usize>>,
+    /// Links, code, images and equations.
+    pub(super) atoms: Vec<Atom>,
     /// Blocks where Markdown has no effect.
     pub(super) verbatim: Vec<Range<usize>>,
 }
@@ -261,16 +284,44 @@ fn tag_of(node: &Node) -> Option<(bool, String)> {
 
 impl Doc {
     pub(super) fn parse(body: &str) -> Self {
-        // The constructs read mode's renderer enables.
-        let mut options = ParseOptions::gfm();
-        options.constructs.math_text = true;
-        options.constructs.math_flow = true;
         let mut doc = Self::default();
-        // Parsing only fails for MDX, which is off.
-        if let Ok(root) = markdown::to_mdast(body, &options) {
-            doc.walk(body, &root);
+        // Equations go by Seton's own rules, which know amounts from TeX: the
+        // Markdown parser sees them as plain words of the same length.
+        let math = math_spans(body);
+        let mut masked = std::borrow::Cow::Borrowed(body);
+        for span in &math {
+            let blank: String = body[span.range.clone()]
+                .bytes()
+                .map(|b| if b == b'\n' { '\n' } else { 'x' })
+                .collect();
+            masked.to_mut().replace_range(span.range.clone(), &blank);
+            if span.display {
+                doc.verbatim.push(span.range.clone());
+            } else {
+                doc.spans.push(Span {
+                    style: None,
+                    outer: span.range.clone(),
+                    inner: span.range.start..span.range.start,
+                });
+                if let Some(text) = inline_tex(&span.tex) {
+                    doc.push_atom(span.range.clone(), None, AtomKind::Math(text));
+                }
+            }
         }
+        // Parsing only fails for MDX, which is off.
+        if let Ok(root) = markdown::to_mdast(&masked, &ParseOptions::gfm()) {
+            doc.walk(&masked, &root);
+        }
+        doc.atoms.sort_by_key(|a| a.outer.start);
         doc
+    }
+
+    fn push_atom(&mut self, outer: Range<usize>, inner: Option<Range<usize>>, kind: AtomKind) {
+        self.atoms.push(Atom {
+            inner: inner.unwrap_or(outer.start..outer.start),
+            outer,
+            kind,
+        });
     }
 
     fn walk(&mut self, body: &str, node: &Node) {
@@ -288,7 +339,7 @@ impl Doc {
                     self.leaves.push(range);
                 }
             }
-            Node::Code(_) | Node::Math(_) | Node::Html(_) => {
+            Node::Code(_) | Node::Html(_) => {
                 self.verbatim.push(outer);
                 return;
             }
@@ -305,20 +356,37 @@ impl Doc {
                     outer.start + n..outer.end - n,
                 );
             }
+            Node::Text(_) => return self.find_escapes(body, outer),
             Node::Link(_) | Node::LinkReference(_) => {
                 let inner = node
                     .children()
                     .and_then(|c| children_range(c))
                     .filter(|_| body[outer.clone()].starts_with('['))
                     .unwrap_or(outer.start..outer.start);
-                push(None, inner);
+                push(None, inner.clone());
+                if let Node::Link(link) = node {
+                    // A bare address is its own label.
+                    let label = match body.as_bytes()[outer.start] {
+                        b'[' => inner,
+                        b'<' => outer.start + 1..outer.end - 1,
+                        _ => outer.clone(),
+                    };
+                    if !label.is_empty() {
+                        self.push_atom(outer, Some(label), AtomKind::Link(link.url.clone()));
+                    }
+                }
             }
             Node::InlineCode(_)
-            | Node::InlineMath(_)
             | Node::Image(_)
             | Node::ImageReference(_)
             | Node::FootnoteReference(_) => {
                 push(None, outer.start..outer.start);
+                let kind = match node {
+                    Node::InlineCode(code) => AtomKind::Code(code.value.clone()),
+                    Node::Image(image) => AtomKind::Image(image.alt.clone()),
+                    _ => return,
+                };
+                self.push_atom(outer, None, kind);
                 return;
             }
             _ => {}
@@ -337,6 +405,20 @@ impl Doc {
             } else {
                 self.walk(body, child);
             }
+        }
+    }
+
+    fn find_escapes(&mut self, body: &str, text: Range<usize>) {
+        let bytes = body[text.clone()].as_bytes();
+        let mut ix = 0;
+        while ix + 1 < bytes.len() {
+            if bytes[ix] != b'\\' || !bytes[ix + 1].is_ascii_punctuation() {
+                ix += 1;
+                continue;
+            }
+            let at = text.start + ix;
+            self.push_atom(at..at + 2, Some(at + 1..at + 2), AtomKind::Escape);
+            ix += 2;
         }
     }
 

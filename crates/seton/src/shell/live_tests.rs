@@ -218,3 +218,19 @@ fn leaving_an_unused_style_removes_it(cx: &mut TestAppContext) {
     app.keys("home");
     assert_eq!(app.text(), "|ab **c** ");
 }
+
+#[gpui::test]
+fn links_open_while_the_caret_is_in_them(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.note("ve [la web](http://x.y) y `code`|");
+    assert_eq!(app.seen(), "ve la web y `code`");
+    app.keys("home");
+    assert_eq!(app.seen(), "ve la web y code");
+    app.keys("right right right");
+    assert_eq!(app.seen(), "ve [la web](http://x.y) y code");
+    app.keys("right right");
+    app.write("X");
+    assert_eq!(app.text(), "ve [lX|a web](http://x.y) y `code`");
+    app.keys("secondary-a secondary-c");
+    assert_eq!(app.seen(), "ve [lXa web](http://x.y) y `code`");
+}

@@ -13,8 +13,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     Action, AppContext, Bounds, Context, DefiniteLength, Entity, EntityInputHandler, Focusable,
     FontStyle, FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Pixels, Render, StrikethroughStyle, Styled, Subscription, UnderlineStyle,
-    Window, canvas, div, fill, point, px, size,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, StrikethroughStyle, Styled,
+    Subscription, UnderlineStyle, Window, canvas, div, fill, point, px, size,
 };
 use gpui_component::input::{
     Backspace, Copy, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd,
@@ -145,7 +145,7 @@ impl LiveEditor {
     }
 
     fn show(&mut self, edited: bool, cx: &mut Context<Self>) {
-        let view = self.doc.view(Some(self.selection.clone()));
+        let view = self.doc.view(self.selection.clone(), self.focused);
         let selection_split = self.input.read(cx).tokens().len() != view.tokens.len();
         if !edited && !selection_split && view == self.shown {
             return;
@@ -160,10 +160,11 @@ impl LiveEditor {
                 content = with;
             }
         }
+        let t = SetonTheme::get(cx);
         let styles = view
             .styles
             .iter()
-            .map(|(range, style)| TextDecoration::new(range.clone(), highlight(*style)))
+            .map(|(range, style)| TextDecoration::new(range.clone(), highlight(t, *style)))
             .collect();
         self.input.update(cx, |input, cx| {
             if let Err(err) = input.set_tokens(content, cx) {
@@ -286,6 +287,22 @@ impl LiveEditor {
         }
     }
 
+    /// Ctrl/⌘+click follows a link; a plain click edits it.
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !event.modifiers.secondary(cx) || event.button != MouseButton::Left {
+            return;
+        }
+        let input = self.input.read(cx);
+        if !input.input_bounds().contains(&event.position) {
+            return;
+        }
+        let (offset, _) = input.index_for_mouse_position(event.position);
+        if let Some(url) = self.doc.link_at(offset) {
+            cx.open_url(url);
+            cx.stop_propagation();
+        }
+    }
+
     fn toggle_todo(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let body = self.doc.body();
         let Some(at) = body[range.clone()]
@@ -313,6 +330,9 @@ fn token_id(token: &Token) -> String {
         Token::Bullet { indent } => format!("bullet:{indent}"),
         Token::Number { indent, .. } => format!("number:{indent}"),
         Token::Todo { indent, done } => format!("todo:{indent}:{done}"),
+        Token::Code(_) => "code".into(),
+        Token::Math(_) => "math".into(),
+        Token::Image(_) => "image".into(),
     }
 }
 
@@ -324,6 +344,10 @@ fn token_label(token: &Token) -> String {
         Token::Number { number, .. } => format!("{number}."),
         Token::Todo { done: true, .. } => "Done".into(),
         Token::Todo { .. } => "To do".into(),
+        Token::Code(text) | Token::Math(text) if !text.is_empty() => text.clone(),
+        Token::Image(alt) if !alt.is_empty() => alt.clone(),
+        Token::Code(_) | Token::Math(_) => " ".into(),
+        Token::Image(_) => "Image".into(),
     }
 }
 
@@ -336,6 +360,35 @@ fn render_token(t: &SetonTheme, token: &InlineTokenContext) -> impl IntoElement 
     let mut el = div().flex().items_center().h(line).flex_none();
     if kind == "hidden" {
         return el.w(px(0.0));
+    }
+    let label = token.token().label().clone();
+    match kind.as_str() {
+        "code" => {
+            return el.child(
+                div()
+                    .px(px(4.0))
+                    .mx(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(t.hover)
+                    .font_family(t.mono_font.clone())
+                    .text_size(gpui::rems(0.95))
+                    .child(label),
+            );
+        }
+        "math" => return el.italic().child(label),
+        "image" => {
+            return el.child(
+                div()
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(t.hairline)
+                    .text_color(t.ink_soft)
+                    .text_size(t.small_size)
+                    .child(label),
+            );
+        }
+        _ => {}
     }
     el = el
         .pl(px(indent * INDENT_WIDTH + 4.0))
@@ -358,16 +411,23 @@ fn render_token(t: &SetonTheme, token: &InlineTokenContext) -> impl IntoElement 
                         .child("✓")
                 }),
         ),
-        _ => el
-            .pr(px(6.0))
-            .text_color(t.ink_soft)
-            .child(token.token().label().clone()),
+        _ => el.pr(px(6.0)).text_color(t.ink_soft).child(label),
     }
 }
 
-fn highlight(style: Style) -> HighlightStyle {
+fn highlight(t: &SetonTheme, style: Style) -> HighlightStyle {
     let mut look = HighlightStyle::default();
     match style {
+        Style::Link => {
+            look.color = Some(t.accent);
+            look.underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: None,
+                wavy: false,
+            });
+        }
+        Style::Code => look.color = Some(t.ink_soft),
+        Style::Symbol => look.color = Some(t.muted),
         Style::Heading(_) | Style::Inline(InlineStyle::Bold) => {
             look.font_weight = Some(FontWeight::BOLD);
         }
@@ -454,6 +514,7 @@ impl Render for LiveEditor {
         el.on_action(cx.listener(|this, _: &SelectBack, _, cx| this.select(Back, cx)))
             .on_action(cx.listener(|this, _: &SelectForward, _, cx| this.select(Forward, cx)))
             .capture_key_down(cx.listener(Self::on_key_down))
+            .capture_any_mouse_down(cx.listener(Self::on_mouse_down))
             .child(
                 Textarea::new(&self.input)
                     .appearance(false)
@@ -467,10 +528,18 @@ impl Render for LiveEditor {
                         move |token, _, _| render_token(&t, token)
                     })
                     .on_token_click(move |event, window, cx| {
-                        if event.token().id().starts_with("todo") {
-                            editor
-                                .update(cx, |this, cx| this.toggle_todo(event.range(), window, cx));
-                        }
+                        let range = event.range();
+                        let id = event.token().id().clone();
+                        editor.update(cx, |this, cx| {
+                            if id.starts_with("todo") {
+                                this.toggle_todo(range, window, cx);
+                            } else if matches!(id.as_ref(), "code" | "math" | "image") {
+                                // Open it for editing, not to be typed over.
+                                this.input.update(cx, |input, cx| {
+                                    input.set_selected_range(range.end..range.end, cx)
+                                });
+                            }
+                        });
                     }),
             )
             // After the text box, whose layout this frame it reads.
