@@ -330,6 +330,17 @@ pub fn url_display_host(url: &str) -> String {
     authority.strip_prefix("www.").unwrap_or(authority).to_string()
 }
 
+/// Whether `text` starts with `http://` or `https://`, ignoring ASCII case.
+///
+/// Uses `str::get` rather than slicing: a fixed byte offset can land inside a
+/// multi-byte character (`ó`, `ñ`, emoji), where `&text[..n]` would panic.
+pub(crate) fn starts_with_http_scheme(text: &str) -> bool {
+    ["http://", "https://"].iter().any(|scheme| {
+        text.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
+}
+
 /// One-way extraction of explicit `http://` / `https://` URLs from note prose
 /// (including Markdown link targets `[label](https://...)`).
 ///
@@ -342,10 +353,7 @@ pub fn extract_urls_from_prose(body: &str) -> Vec<String> {
 
     while i < bytes.len() {
         let rest = &body[i..];
-        let is_scheme = rest.len() > 7
-            && (rest[..7].eq_ignore_ascii_case("http://")
-                || (rest.len() > 8 && rest[..8].eq_ignore_ascii_case("https://")));
-        if !is_scheme {
+        if !starts_with_http_scheme(rest) {
             let ch_len = rest.chars().next().map_or(1, char::len_utf8);
             i += ch_len;
             continue;
@@ -532,6 +540,19 @@ mod tests {
         assert_eq!(
             unattached_prose_urls(body, &attached),
             vec!["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
+    }
+
+    #[test]
+    fn extracts_urls_from_prose_with_multibyte_characters() {
+        // Regression: byte offsets 7/8 used to land inside `ó` and panic.
+        assert!(extract_urls_from_prose("Sobre có").is_empty());
+        assert!(extract_urls_from_prose("Sobre cómo").is_empty());
+        assert!(extract_urls_from_prose("mañana será otro día 🚀 日本語").is_empty());
+
+        assert_eq!(
+            extract_urls_from_prose("Sobre cómo: https://gpui.rs/ y también HTTP://example.com/año"),
+            vec!["https://gpui.rs/", "HTTP://example.com/año"]
         );
     }
 

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::domain::note::{KnownTextContext, TextContextRelationship};
+use crate::logic::contexts::starts_with_http_scheme;
 use crate::logic::memory::NoteRelation;
 
 pub const MAX_GHOST_TAGS: usize = 5;
@@ -85,10 +86,7 @@ pub fn extract_inline_tags(body: &str) -> Vec<String> {
             }
 
             // Skip http:// or https:// URLs so fragments like `#section` aren't tags.
-            let rest = &line[byte_ix..];
-            if (rest.len() > 7 && rest[..7].eq_ignore_ascii_case("http://"))
-                || (rest.len() > 8 && rest[..8].eq_ignore_ascii_case("https://"))
-            {
+            if starts_with_http_scheme(&line[byte_ix..]) {
                 while i < chars.len() && !chars[i].1.is_whitespace() {
                     i += 1;
                 }
@@ -533,6 +531,15 @@ mod tests {
             normalized_label: label.to_lowercase(),
             use_count,
         }
+    }
+
+    #[test]
+    fn extracts_inline_tags_from_multibyte_prose() {
+        // Regression: byte offsets 7/8 used to land inside `ó` and panic.
+        assert_eq!(
+            extract_inline_tags("Sobre cómo #diseño https://example.com/año#sección"),
+            vec!["diseño"]
+        );
     }
 
     #[test]

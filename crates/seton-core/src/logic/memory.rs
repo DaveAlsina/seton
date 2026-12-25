@@ -215,9 +215,11 @@ pub fn grade_recall_locally(attempt: &str, sentences: &[String]) -> RecallGrade 
                 .iter()
                 .filter(|w| {
                     attempt_words.contains(w.as_str())
-                        || attempt_words
-                            .iter()
-                            .any(|aw| aw.len() >= 5 && w.len() >= 5 && aw[..4] == w[..4])
+                        || attempt_words.iter().any(|aw| {
+                            aw.len() >= 5
+                                && w.len() >= 5
+                                && aw.chars().take(4).eq(w.chars().take(4))
+                        })
                 })
                 .count();
             (((hits as f64 / (s_words.len().min(6) as f64)) * 100.0).round() as u8).clamp(15, 100)
@@ -244,6 +246,15 @@ pub fn grade_recall_locally(attempt: &str, sentences: &[String]) -> RecallGrade 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grades_recall_with_multibyte_words() {
+        // Regression: byte offset 4 used to land inside `á` and panic.
+        let sentences = vec!["Las notas están guardadas".to_string()];
+        let grade = grade_recall_locally("estás guardando", &sentences);
+        assert_eq!(grade.sentences.len(), 1);
+        assert!(grade.overall_pct > 15);
+    }
 
     #[test]
     fn spacing_grows_on_good_recall_and_resets_on_miss() {
