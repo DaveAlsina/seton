@@ -259,7 +259,8 @@ impl SetonShell {
                     .absolute()
                     .top(px(28.0))
                     .bottom(px(12.0))
-                    .left(px(32.0))
+                    .when(reading, |el| el.left(px(32.0)))
+                    .when(!reading, |el| el.left_0())
                     .right(px(32.0))
                     .child(if reading {
                         self.render_preview(&t, &body, window, cx)

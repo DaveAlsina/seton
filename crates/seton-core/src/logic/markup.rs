@@ -10,7 +10,10 @@
 
 use std::ops::Range;
 
-use markdown::{ParseOptions, mdast::Node};
+use markdown::{
+    ParseOptions,
+    mdast::{AlignKind, Node},
+};
 
 use super::math::{inline_tex, math_spans};
 
@@ -249,6 +252,35 @@ pub(super) enum AtomKind {
     Escape,
 }
 
+/// A block that looks nothing like its source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    Heading(u8),
+    Code {
+        lang: String,
+        /// Whether the last line is the closing fence.
+        closed: bool,
+    },
+    Math(String),
+    /// The source of every cell, the header row first.
+    Table {
+        align: Vec<Align>,
+        rows: Vec<Vec<Range<usize>>>,
+    },
+    Rule,
+    Image {
+        url: String,
+        alt: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Default)]
 pub(super) struct Doc {
     pub(super) spans: Vec<Span>,
@@ -256,6 +288,8 @@ pub(super) struct Doc {
     pub(super) leaves: Vec<Range<usize>>,
     /// Links, code, images and equations.
     pub(super) atoms: Vec<Atom>,
+    /// Blocks the editor can draw finished, with their source.
+    pub(super) blocks: Vec<(Range<usize>, Block)>,
     /// Blocks where Markdown has no effect.
     pub(super) verbatim: Vec<Range<usize>>,
 }
@@ -295,8 +329,10 @@ impl Doc {
                 .map(|b| if b == b'\n' { '\n' } else { 'x' })
                 .collect();
             masked.to_mut().replace_range(span.range.clone(), &blank);
-            if span.display {
+            if span.display && fills_lines(body, &span.range) {
                 doc.verbatim.push(span.range.clone());
+                doc.blocks
+                    .push((span.range.clone(), Block::Math(span.tex.clone())));
             } else {
                 doc.spans.push(Span {
                     style: None,
@@ -339,7 +375,53 @@ impl Doc {
                     self.leaves.push(range);
                 }
             }
-            Node::Code(_) | Node::Html(_) => {
+            Node::Code(code) => {
+                self.verbatim.push(outer.clone());
+                let source = &body[outer.clone()];
+                let fence = source.trim_start().chars().next();
+                if fills_lines(body, &outer) && matches!(fence, Some('`' | '~')) {
+                    let last = source.lines().last().unwrap_or_default().trim();
+                    let closed = source.contains('\n')
+                        && last.len() >= 3
+                        && last.chars().all(|c| Some(c) == fence);
+                    let lang = code.lang.clone().unwrap_or_default();
+                    self.blocks.push((outer, Block::Code { lang, closed }));
+                }
+                return;
+            }
+            Node::ThematicBreak(_) => {
+                if fills_lines(body, &outer) {
+                    self.blocks.push((outer, Block::Rule));
+                }
+                return;
+            }
+            Node::Table(table) if fills_lines(body, &outer) => {
+                let align = table.align.iter().map(|a| match a {
+                    AlignKind::Center => Align::Center,
+                    AlignKind::Right => Align::Right,
+                    AlignKind::Left | AlignKind::None => Align::Left,
+                });
+                let cell = |cell: &Node| {
+                    let at = span_of(cell).start;
+                    let content = cell.children().and_then(|c| children_range(c));
+                    content.unwrap_or_else(|| {
+                        let bar = usize::from(body[at..].starts_with('|'));
+                        at + bar..at + bar
+                    })
+                };
+                let row = |row: &Node| {
+                    let cells = row.children().map(|c| c.as_slice()).unwrap_or_default();
+                    cells.iter().map(cell).collect()
+                };
+                self.blocks.push((
+                    outer.clone(),
+                    Block::Table {
+                        align: align.collect(),
+                        rows: table.children.iter().map(row).collect(),
+                    },
+                ));
+            }
+            Node::Html(_) => {
                 self.verbatim.push(outer);
                 return;
             }
@@ -390,6 +472,13 @@ impl Doc {
                 return;
             }
             _ => {}
+        }
+        if let Node::Paragraph(paragraph) = node
+            && let [Node::Image(image)] = paragraph.children.as_slice()
+            && fills_lines(body, &span_of(node))
+        {
+            let (url, alt) = (image.url.clone(), image.alt.clone());
+            self.blocks.push((span_of(node), Block::Image { url, alt }));
         }
 
         let Some(children) = node.children() else {
@@ -499,6 +588,13 @@ impl Doc {
                     && offset < s.outer.end
             })
     }
+}
+
+/// Whether `range` is whole lines with nothing before or after it.
+fn fills_lines(body: &str, range: &Range<usize>) -> bool {
+    let before = body[..range.start].rsplit('\n').next().unwrap_or("");
+    let after = body[range.end..].split('\n').next().unwrap_or("");
+    before.trim().is_empty() && after.trim().is_empty()
 }
 
 fn trim(body: &str, range: Range<usize>) -> Range<usize> {

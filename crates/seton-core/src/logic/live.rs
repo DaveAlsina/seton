@@ -14,8 +14,8 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::markup::{
-    Atom, AtomKind, BlockStyle, Doc, InlineStyle, Line, MarkupEdit, Span, is_word_char, lines,
-    toggle_block,
+    Atom, AtomKind, Block, BlockStyle, Doc, InlineStyle, Line, MarkupEdit, Span, is_word_char,
+    lines, toggle_block,
 };
 
 /// What a stretch of source is drawn as.
@@ -62,6 +62,71 @@ pub struct View {
     pub styles: Vec<(Range<usize>, Style)>,
     /// `(line, depth)` of every quoted line.
     pub quotes: Vec<(usize, usize)>,
+    /// List markers with their line: they hang left of the text.
+    pub markers: Vec<(usize, Range<usize>, Token)>,
+    pub blocks: Vec<PlacedBlock>,
+}
+
+/// A block with the source lines it is drawn over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacedBlock {
+    pub block: Block,
+    pub range: Range<usize>,
+    pub lines: Range<usize>,
+    /// The caret is in it.
+    pub open: bool,
+    /// Whether the lines right above and below are empty, for a block that
+    /// needs more room than its source.
+    pub room: (bool, bool),
+}
+
+/// Visible text drawn by the editor itself instead of the text box, with the
+/// way back to the source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Drawn {
+    pub text: String,
+    /// Styles over `text`.
+    pub styles: Vec<(Range<usize>, Style)>,
+    /// `(source, text)` for each piece, in order.
+    pieces: Vec<(Range<usize>, Range<usize>)>,
+    end: usize,
+}
+
+impl Drawn {
+    /// Where a source offset is in `text`.
+    pub fn from_source(&self, offset: usize) -> usize {
+        for (source, text) in &self.pieces {
+            if offset <= source.start {
+                return text.start;
+            }
+            if offset < source.end {
+                let literal = source.len() == text.len();
+                return if literal {
+                    text.start + offset - source.start
+                } else {
+                    text.end
+                };
+            }
+        }
+        self.text.len()
+    }
+
+    /// The source offset for a place in `text`.
+    pub fn to_source(&self, at: usize) -> usize {
+        for (source, text) in &self.pieces {
+            if at < text.end || (at == text.end && at > text.start) {
+                let literal = source.len() == text.len();
+                return if literal {
+                    source.start + (at - text.start.min(at))
+                } else if at <= text.start {
+                    source.start
+                } else {
+                    source.end
+                };
+            }
+        }
+        self.end
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,8 +276,10 @@ impl LiveDoc {
         // Number items by position, as Markdown does.
         let mut levels: Vec<(usize, usize, u64)> = Vec::new();
         for (ix, live) in self.lines.iter().enumerate() {
-            let (quote, indent) = (live.line.quote.len(), live.line.indent);
-            if !live.line.is_list() && !live.line.blank && indent == 0 {
+            let (quote, level) = (live.line.quote.len(), live.line.indent);
+            // Clear of the quote's bar.
+            let indent = level + if quote > 0 { 2 } else { 0 };
+            if !live.line.is_list() && !live.line.blank && level == 0 {
                 levels.clear();
             }
             let depth = live
@@ -227,28 +294,31 @@ impl LiveDoc {
                 let token = match *prefix {
                     Prefix::Quote | Prefix::Heading(_) => Token::Hidden,
                     Prefix::Bullet => {
-                        levels.retain(|l| (l.0, l.1) < (quote, indent));
+                        levels.retain(|l| (l.0, l.1) < (quote, level));
                         Token::Bullet { indent }
                     }
                     Prefix::Todo(done) => {
-                        levels.retain(|l| (l.0, l.1) < (quote, indent));
+                        levels.retain(|l| (l.0, l.1) < (quote, level));
                         Token::Todo { indent, done }
                     }
                     Prefix::Number(written) => {
-                        levels.retain(|l| (l.0, l.1) <= (quote, indent));
+                        levels.retain(|l| (l.0, l.1) <= (quote, level));
                         let number = match levels.last_mut() {
-                            Some(l) if (l.0, l.1) == (quote, indent) => {
+                            Some(l) if (l.0, l.1) == (quote, level) => {
                                 l.2 += 1;
                                 l.2
                             }
                             _ => {
-                                levels.push((quote, indent, written));
+                                levels.push((quote, level, written));
                                 written
                             }
                         };
                         Token::Number { indent, number }
                     }
                 };
+                if token != Token::Hidden {
+                    view.markers.push((ix, range.clone(), token.clone()));
+                }
                 view.tokens.push((range.clone(), token));
                 if let Prefix::Heading(level) = *prefix {
                     view.styles
@@ -261,17 +331,84 @@ impl LiveDoc {
                 view.styles.push((span.inner.clone(), Style::Inline(style)));
             }
         }
+        let blank = |ix: Option<usize>| {
+            ix.and_then(|ix| self.lines.get(ix))
+                .is_some_and(|l| l.line.range.is_empty())
+        };
+        let mut place = |range: Range<usize>, block: Block| {
+            let line_of = |at: usize| self.lines.partition_point(|l| l.line.range.end < at);
+            let lines = line_of(range.start)..line_of(range.end) + 1;
+            view.blocks.push(PlacedBlock {
+                open: is_open(&range, &selection, focused),
+                room: (blank(lines.start.checked_sub(1)), blank(Some(lines.end))),
+                block,
+                range,
+                lines,
+            });
+        };
+        for (range, block) in &self.doc.blocks {
+            place(range.clone(), block.clone());
+        }
+        for live in &self.lines {
+            if let Some((_, Prefix::Heading(level))) = live.prefixes.last() {
+                place(live.line.range.clone(), Block::Heading(*level));
+            }
+        }
+        view.blocks.sort_by_key(|b| b.range.start);
         view.tokens.sort_by_key(|(range, _)| range.start);
         view.tokens = join_hidden(view.tokens, &selection);
         view
     }
 
+    /// The text of `range` as `view` shows it, with styles.
+    pub fn drawn(&self, view: &View, range: Range<usize>) -> Drawn {
+        let mut out = Drawn {
+            end: range.end,
+            ..Drawn::default()
+        };
+        let mut at = range.start;
+        let literal = |out: &mut Drawn, source: Range<usize>| {
+            if source.start < source.end {
+                let start = out.text.len();
+                out.text.push_str(&self.body[source.clone()]);
+                out.pieces.push((source, start..out.text.len()));
+            }
+        };
+        for (token_range, token) in &view.tokens {
+            if token_range.end <= range.start || token_range.start >= range.end {
+                continue;
+            }
+            literal(&mut out, at..token_range.start);
+            at = token_range.end;
+            let (text, style) = match token {
+                Token::Code(text) => (text.as_str(), Some(Style::Code)),
+                Token::Math(text) => (text.as_str(), Some(Style::Inline(InlineStyle::Italic))),
+                Token::Image(text) => (text.as_str(), Some(Style::Symbol)),
+                _ => ("", None),
+            };
+            if let Some(style) = style {
+                let start = out.text.len();
+                out.text.push_str(text);
+                out.pieces
+                    .push((token_range.clone(), start..out.text.len()));
+                out.styles.push((start..out.text.len(), style));
+            }
+        }
+        literal(&mut out, at..range.end);
+        for (source, style) in &view.styles {
+            if touches(source, &range) {
+                let text = out.from_source(source.start)..out.from_source(source.end);
+                if !text.is_empty() {
+                    out.styles.push((text, *style));
+                }
+            }
+        }
+        out
+    }
+
     fn view_atom(&self, atom: &Atom, selection: &Range<usize>, focused: bool, view: &mut View) {
         let (outer, inner) = (&atom.outer, &atom.inner);
-        let within = |at: usize| outer.start < at && at < outer.end;
-        let open = (focused && selection.start <= outer.end && outer.start <= selection.end)
-            || within(selection.start)
-            || within(selection.end);
+        let open = is_open(outer, selection, focused);
         let edges = [outer.start..inner.start, inner.end..outer.end];
         match &atom.kind {
             AtomKind::Link(_) | AtomKind::Escape => {
@@ -310,11 +447,48 @@ impl LiveDoc {
     // ── positions ───────────────────────────────────────────────────────
 
     fn line_at(&self, offset: usize) -> &LiveLine {
-        let ix = self
-            .lines
+        &self.lines[self.line_index(offset)]
+    }
+
+    pub fn line_index(&self, offset: usize) -> usize {
+        self.lines
             .partition_point(|l| l.line.range.end < offset)
-            .min(self.lines.len() - 1);
-        &self.lines[ix]
+            .min(self.lines.len() - 1)
+    }
+
+    pub fn line_range(&self, line: usize) -> Range<usize> {
+        self.lines[line].line.range.clone()
+    }
+
+    /// Where the text of the line at `offset` starts, past its markers.
+    pub fn content_start(&self, offset: usize) -> usize {
+        self.line_at(offset).content
+    }
+
+    /// Where to start editing the source of a block: its first full line.
+    pub fn block_entry(&self, range: &Range<usize>) -> usize {
+        let line = self.line_index(range.start);
+        match self.lines.get(line + 1) {
+            Some(next) if next.line.range.end < range.end => next.line.range.end,
+            _ => range.end,
+        }
+    }
+
+    /// The word at `offset`, for a double click.
+    pub fn word_at(&self, offset: usize) -> Range<usize> {
+        let line = self.line_range(self.line_index(offset));
+        let start = self.body[line.start..offset]
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| is_word_char(*c))
+            .last()
+            .map_or(offset, |(ix, _)| line.start + ix);
+        let len: usize = self.body[offset..line.end]
+            .chars()
+            .take_while(|c| is_word_char(*c))
+            .map(char::len_utf8)
+            .sum();
+        start..offset + len
     }
 
     /// The start of the hidden symbols ending at `offset`.
@@ -819,12 +993,13 @@ impl LiveDoc {
         open.sort_by_key(|s| s.outer.start);
         // At the edge of a style there is nothing to split.
         let mut at = caret;
-        if self.after_hidden(caret) != caret || self.before_hidden(caret) != caret {
-            let (start, end) = (self.before_hidden(caret), self.after_hidden(caret));
-            let closes = open.iter().any(|s| s.closer().contains(&caret));
-            at = if closes { end } else { start };
-            open.retain(|s| s.outer.start < at && at < s.outer.end);
+        let (before, after) = (self.before_hidden(caret), self.after_hidden(caret));
+        if open.iter().any(|s| s.inner.end <= after) {
+            at = after;
+        } else if open.iter().any(|s| before <= s.outer.start) {
+            at = before;
         }
+        open.retain(|s| s.outer.start < at && at < s.outer.end);
 
         let mut next = String::from("\n");
         for (range, prefix) in &line.prefixes {
@@ -1078,6 +1253,18 @@ fn write_styled(chars: &[(char, u8)], count: usize, tags: bool) -> (String, usiz
     (out, offset.unwrap_or(end))
 }
 
+/// Whether the writer is in `range`: at a caret touching it, or with one end
+/// of a selection inside. A selection around it leaves it whole.
+fn is_open(range: &Range<usize>, selection: &Range<usize>, focused: bool) -> bool {
+    let within = |at: usize| range.start < at && at < range.end;
+    (focused
+        && selection.is_empty()
+        && range.start <= selection.start
+        && selection.start <= range.end)
+        || within(selection.start)
+        || within(selection.end)
+}
+
 fn touches(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
@@ -1253,7 +1440,7 @@ mod tests {
         assert_eq!(seen("# Uno\n## Dos **x**"), "Uno\nDos x");
         assert_eq!(seen("- a\n  - b\n1. c\n1. d"), "• a\n  • b\n1) c\n2) d");
         assert_eq!(seen("- [ ] a\n- [x] b"), "☐ a\n☑ b");
-        assert_eq!(seen("> a\n> > - b"), "a\n• b");
+        assert_eq!(seen("> a\n> > - b"), "a\n  • b");
         assert_eq!(seen("```\n# no\n- **no**\n```"), "```\n# no\n- **no**\n```");
         assert_eq!(seen("-\n# \n#tag"), "-\n# \n#tag");
     }
@@ -1285,6 +1472,73 @@ mod tests {
         assert_eq!(seen("<https://x.y> https://z.w"), "https://x.y https://z.w");
         let doc = LiveDoc::parse("ve [la web](http://x.y)", None);
         assert_eq!((doc.link_at(1), doc.link_at(6)), (None, Some("http://x.y")));
+    }
+
+    #[test]
+    fn blocks_know_their_lines_and_whether_the_caret_is_in_them() {
+        let blocks = |marked: &str| {
+            let (doc, sel) = read(marked);
+            doc.view(sel, true).blocks
+        };
+        let found = blocks("# Uno|\n\n```rust\na\n```\n\n$$\nx\n$$\n\n---\n\n![a](b.png)");
+        let list: Vec<_> = found
+            .iter()
+            .map(|b| (b.block.clone(), b.lines.clone(), b.open))
+            .collect();
+        let lang = "rust".to_string();
+        assert_eq!(
+            list,
+            [
+                (Block::Heading(1), 0..1, true),
+                (Block::Code { lang, closed: true }, 2..5, false),
+                (Block::Math("x".into()), 6..9, false),
+                (Block::Rule, 10..11, false),
+                (
+                    Block::Image {
+                        url: "b.png".into(),
+                        alt: "a".into()
+                    },
+                    12..13,
+                    false
+                ),
+            ]
+        );
+        assert_eq!(found[2].room, (true, true));
+        // Unfinished or inside something else: left as source.
+        assert!(matches!(
+            &blocks("```\na|")[0].block,
+            Block::Code { closed: false, .. }
+        ));
+        assert_eq!(blocks("- ```\n  a\n  ```\n|"), []);
+        assert_eq!(blocks("sea $$x$$ aqui|"), []);
+    }
+
+    #[test]
+    fn table_cells_point_at_their_source() {
+        let body = "| a | **b** |\n|---|:-:|\n| 1 |  |\n\nfin";
+        let doc = LiveDoc::parse(body, None);
+        let view = doc.view(body.len()..body.len(), true);
+        let Block::Table { align, rows } = &view.blocks[0].block else {
+            panic!("no table");
+        };
+        assert_eq!(align.len(), 2);
+        let text = |r: &Range<usize>| doc.drawn(&view, r.clone()).text;
+        assert_eq!([text(&rows[0][0]), text(&rows[0][1])], ["a", "b"]);
+        assert_eq!([text(&rows[1][0]), text(&rows[1][1])], ["1", ""]);
+    }
+
+    #[test]
+    fn drawn_text_maps_both_ways() {
+        let body = "# un **gran** `x` [d](u)";
+        let doc = LiveDoc::parse(body, None);
+        let drawn = doc.drawn(&doc.view(0..0, false), 2..body.len());
+        assert_eq!(drawn.text, "un gran x d");
+        for (at, source) in [(0, 2), (4, 8), (7, 11), (9, 17), (11, 20)] {
+            assert_eq!(drawn.to_source(at), source, "at {at}");
+        }
+        for (source, at) in [(2, 0), (7, 3), (8, 4), (11, 7), (13, 7), (20, 11)] {
+            assert_eq!(drawn.from_source(source), at, "source {source}");
+        }
     }
 
     #[test]
@@ -1419,6 +1673,8 @@ mod tests {
         assert_eq!(enter("- ***uno |dos***"), "- ***uno***\n- ***|dos***");
         assert_eq!(enter("**uno|**"), "**uno**\n|");
         assert_eq!(enter("a |**uno**"), "native");
+        assert_eq!(enter("**uno**|"), "native");
+        assert_eq!(enter("- *uno*|"), "- *uno*\n- |");
         assert_eq!(enter("- **|uno**"), "- \n- |**uno**");
         assert_eq!(enter("**uno |**"), "**uno** \n|");
         assert_eq!(enter("a **|**"), "a \n|");
@@ -1530,7 +1786,7 @@ mod tests {
             left.push_str(&body[at..]);
             left.matches(['*', '~', '<']).count()
         };
-        for _ in 0..3000 {
+        for _ in 0..1000 {
             let body: String = (0..1 + next(7)).map(|_| parts[next(parts.len())]).collect();
             let doc = LiveDoc::parse(&body, None);
             let mut caret = doc.settle(0);

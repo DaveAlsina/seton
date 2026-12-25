@@ -7,6 +7,7 @@
 //! All state lives in `crate::state`; this module only renders it and routes
 //! input/actions into the `Workspace` entities.
 
+mod blocks;
 mod calendar;
 pub mod capture;
 mod editor;
@@ -164,7 +165,7 @@ impl SetonShell {
                 .placeholder("Start writing…")
         });
         let prose_size = SetonTheme::get(cx).prose_size;
-        let editor = live::live_editor(&editor_input, prose_size, gpui::relative(1.7), window, cx);
+        let editor = live::live_editor(&editor_input, prose_size, gpui::relative(1.7), |t| t.bg, px(32.0), window, cx);
         let context_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag or paste a link"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes"));

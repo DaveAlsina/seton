@@ -7,33 +7,43 @@
 //! Keys that act on text next to a hidden symbol go through the edit rules in
 //! the same module first.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Action, AppContext, Bounds, Context, DefiniteLength, Entity, EntityInputHandler, Focusable,
-    FontStyle, FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Render, StrikethroughStyle, Styled,
-    Subscription, UnderlineStyle, Window, canvas, div, fill, point, px, size,
+    Action, App, AppContext, Bounds, Context, DefiniteLength, Entity, EntityInputHandler,
+    Focusable, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, ParentElement, Pixels,
+    Point, Render, ShapedLine, StrikethroughStyle, Styled, Subscription, TextAlign, TextRun,
+    UnderlineStyle, Window, canvas, div, fill, point, px, size,
 };
 use gpui_component::input::{
     Backspace, Copy, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd,
-    DeleteToPreviousWordStart, Enter, IndentInline, InlineToken, InlineTokenContext, InputContent,
-    InputEvent, MoveLeft, MoveRight, MoveToPreviousWord, OutdentInline, Paste, RopeExt,
-    TextDecoration, Textarea, TextareaState,
+    DeleteToPreviousWordStart, Enter, IndentInline, InlineToken, InlineTokenContext,
+    InlineTokenError, InputContent, InputEvent, MoveLeft, MoveRight, MoveToPreviousWord,
+    OutdentInline, Paste, RopeExt, TextDecoration, Textarea, TextareaState,
 };
 use seton_core::logic::live::{Direction, LiveDoc, Style, Token, View};
 use seton_core::logic::markup::{InlineStyle, MarkupEdit};
 
+use super::blocks::{Equation, Hit, Layer, Page, render_equation};
 use crate::actions::{SelectBack, SelectForward};
 use crate::theme::SetonTheme;
 
-/// Room for a list marker, and what each space of indentation adds.
-const MARKER_WIDTH: f32 = 24.0;
+/// What each space of indentation adds, and the gap between a list marker and
+/// its text. Markers hang left of the text, so wrapped lines stay aligned.
 const INDENT_WIDTH: f32 = 10.0;
-/// Quote bars hang left of the text, so wrapped lines stay aligned.
+const MARKER_GAP: f32 = 8.0;
+const CHECKBOX: f32 = 14.0;
+/// Quote bars hang too.
 const QUOTE_GAP: f32 = 14.0;
 const QUOTE_STEP: f32 = 6.0;
+/// Half a caret blink, as the text box does it.
+const BLINK: Duration = Duration::from_millis(500);
 
 pub(crate) struct LiveEditor {
     input: Entity<TextareaState>,
@@ -44,6 +54,20 @@ pub(crate) struct LiveEditor {
     selection: Range<usize>,
     focused: bool,
     shown: View,
+    /// The colour the note is written on, to paint blocks over their source.
+    paper: fn(&SetonTheme) -> Hsla,
+    /// Room left of the text for list markers and quote bars.
+    gutter: Pixels,
+    /// Checkboxes drawn last frame, with their source.
+    checkboxes: Vec<(Bounds<Pixels>, Range<usize>)>,
+    /// Blocks drawn last frame, for the mouse.
+    hits: Rc<RefCell<Vec<Hit>>>,
+    /// Where a mouse selection that began on a block started.
+    drag: Option<usize>,
+    /// The last edit or move: the caret in a block blinks from here.
+    active_at: Instant,
+    equations: RefCell<HashMap<String, Equation>>,
+    equation_color: Hsla,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,6 +76,8 @@ impl LiveEditor {
         input: &Entity<TextareaState>,
         text_size: Pixels,
         line_height: impl Into<DefiniteLength>,
+        paper: fn(&SetonTheme) -> Hsla,
+        gutter: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -71,6 +97,14 @@ impl LiveEditor {
             selection: 0..0,
             focused: false,
             shown: View::default(),
+            paper,
+            gutter,
+            checkboxes: Vec::new(),
+            hits: Rc::default(),
+            drag: None,
+            active_at: Instant::now(),
+            equations: RefCell::default(),
+            equation_color: Hsla::default(),
             _subscriptions: subscriptions,
         };
         this.sync(window, cx);
@@ -94,8 +128,13 @@ impl LiveEditor {
         let edited = text.as_ref() != self.doc.body();
         let moved = selection != self.selection || focused != self.focused;
         if !edited && !moved {
+            // The text box also reports its caret blinking; ours keeps time.
+            if focused && self.shown.blocks.iter().any(|b| b.open) {
+                cx.notify();
+            }
             return;
         }
+        self.active_at = Instant::now();
         self.selection = selection.clone();
         self.focused = focused;
 
@@ -140,32 +179,47 @@ impl LiveEditor {
         });
         let caret = edit.selection.is_empty().then_some(edit.selection.start);
         self.selection = edit.selection;
+        self.active_at = Instant::now();
         self.doc = LiveDoc::parse(&self.input.read(cx).value(), caret);
         self.show(true, cx);
+    }
+
+    /// The text box wraps a line with hidden symbols as if all of it were in
+    /// the box's own font, and bold is wider. So with any bold in the note the
+    /// box itself is bold and [`Self::show`] marks the rest as regular: such a
+    /// line may wrap a little early, but never runs off the edge.
+    fn has_bold(&self) -> bool {
+        self.shown
+            .styles
+            .iter()
+            .any(|(_, style)| *style == Style::Inline(InlineStyle::Bold))
     }
 
     fn show(&mut self, edited: bool, cx: &mut Context<Self>) {
         let view = self.doc.view(self.selection.clone(), self.focused);
         let selection_split = self.input.read(cx).tokens().len() != view.tokens.len();
         if !edited && !selection_split && view == self.shown {
+            // Blocks draw their own caret and selection.
+            cx.notify();
             return;
         }
         let body = self.doc.body();
-        let mut content = InputContent::new(body.to_string());
-        for (range, token) in &view.tokens {
-            let token = InlineToken::new(token_id(token), body[range.clone()].to_string())
-                .with_label(token_label(token));
-            // A range the text box can't draw as one unit stays as source.
-            if let Ok(with) = content.clone().with_token(range.clone(), token) {
-                content = with;
-            }
-        }
+        let content = tokens(body, &view);
         let t = SetonTheme::get(cx);
-        let styles = view
+        let mut styles: Vec<TextDecoration> = view
             .styles
             .iter()
+            // Headings are drawn over their source at their own size.
+            .filter(|(_, style)| !matches!(style, Style::Heading(_)))
             .map(|(range, style)| TextDecoration::new(range.clone(), highlight(t, *style)))
             .collect();
+        styles.extend(regular_text(&view, body.len()).into_iter().map(|range| {
+            let regular = HighlightStyle {
+                font_weight: Some(FontWeight::NORMAL),
+                ..HighlightStyle::default()
+            };
+            TextDecoration::new(range, regular)
+        }));
         self.input.update(cx, |input, cx| {
             if let Err(err) = input.set_tokens(content, cx) {
                 log::debug!("live view: {err:?}");
@@ -287,20 +341,201 @@ impl LiveEditor {
         }
     }
 
-    /// Ctrl/⌘+click follows a link; a plain click edits it.
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !event.modifiers.secondary(cx) || event.button != MouseButton::Left {
+    /// The source offset under the mouse, and whether a block drew it.
+    fn offset_at(&self, position: Point<Pixels>, cx: &Context<Self>) -> (usize, bool) {
+        let hits = self.hits.borrow();
+        match hits.iter().find_map(|hit| hit.offset_at(position)) {
+            Some(offset) => (offset.min(self.doc.body().len()), true),
+            None => (
+                self.input.read(cx).index_for_mouse_position(position).0,
+                false,
+            ),
+        }
+    }
+
+    /// Ctrl/⌘+click follows a link; a plain click edits it. Clicks on a block
+    /// go where its text says, not the source under it.
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let checkbox = self
+            .checkboxes
+            .iter()
+            .find(|(bounds, _)| bounds.contains(&event.position));
+        if let Some((_, range)) = checkbox.filter(|_| event.button == MouseButton::Left) {
+            let range = range.clone();
+            self.toggle_todo(range, window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
             return;
         }
         let input = self.input.read(cx);
-        if !input.input_bounds().contains(&event.position) {
+        let text = input.input_bounds();
+        if event.button != MouseButton::Left
+            || !(text.top()..text.bottom()).contains(&event.position.y)
+            || event.position.x > text.right()
+        {
             return;
         }
-        let (offset, _) = input.index_for_mouse_position(event.position);
-        if let Some(url) = self.doc.link_at(offset) {
-            cx.open_url(url);
-            cx.stop_propagation();
+        // Beside the text, a click goes to the start of its line.
+        let beside = event.position.x < text.left();
+        let position = point(event.position.x.max(text.left()), event.position.y);
+        let selection = input.selected_range();
+        let (offset, on_block) = self.offset_at(position, cx);
+        if event.modifiers.secondary(cx) {
+            if let Some(url) = self.doc.link_at(offset) {
+                cx.open_url(url);
+                cx.stop_propagation();
+            }
+            return;
         }
+        if !on_block && !beside {
+            return;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        let range = match event.click_count {
+            _ if event.modifiers.shift => selection.start.min(offset)..selection.end.max(offset),
+            1 => offset..offset,
+            2 => self.doc.word_at(offset),
+            _ => self.doc.line_range(self.doc.line_index(offset)),
+        };
+        self.drag = (event.click_count == 1).then_some(offset);
+        self.input
+            .update(cx, |input, cx| input.set_selected_range(range, cx));
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(anchor) = self.drag else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
+        let (head, _) = self.offset_at(event.position, cx);
+        self.input.update(cx, |input, cx| {
+            input.set_selected_range_with_direction(
+                anchor.min(head)..anchor.max(head),
+                head < anchor,
+                cx,
+            )
+        });
+    }
+
+    /// Lays out quote bars and list markers beside this frame's text.
+    fn margin(&mut self, window: &mut Window, cx: &mut App) -> Margin {
+        let t = SetonTheme::get(cx).clone();
+        let input = self.input.read(cx);
+        let mut margin = Margin::default();
+        self.checkboxes.clear();
+        let Some(line_height) = input.line_height() else {
+            return margin;
+        };
+        for (line, depth) in &self.shown.quotes {
+            let Some(rows) = input.row_bounds(*line) else {
+                continue;
+            };
+            for level in 0..*depth {
+                let x = rows.left() - px(QUOTE_GAP + QUOTE_STEP * level as f32);
+                let bar = Bounds::new(point(x, rows.top()), size(px(2.0), rows.size.height));
+                margin.boxes.push(fill(bar, t.muted));
+            }
+        }
+        for (line, source, token) in &self.shown.markers {
+            let Some(rows) = input.row_bounds(*line) else {
+                continue;
+            };
+            let end = |indent: usize| rows.left() + px(indent as f32 * INDENT_WIDTH - MARKER_GAP);
+            let (label, right) = match token {
+                Token::Bullet { indent } => ("•".to_string(), end(*indent)),
+                Token::Number { indent, number } => (format!("{number}."), end(*indent)),
+                Token::Todo { indent, done } => {
+                    let side = px(CHECKBOX);
+                    let bounds = Bounds::new(
+                        point(end(*indent) - side, rows.top() + (line_height - side) / 2.0),
+                        size(side, side),
+                    );
+                    let (inside, edge) = if *done {
+                        (t.accent, t.accent)
+                    } else {
+                        (gpui::transparent_black(), t.muted)
+                    };
+                    margin.boxes.push(
+                        fill(bounds, inside)
+                            .corner_radii(px(3.0))
+                            .border_widths(px(1.0))
+                            .border_color(edge),
+                    );
+                    self.checkboxes
+                        .push((bounds.dilate(px(4.0)), source.clone()));
+                    if !done {
+                        continue;
+                    }
+                    ("✓".to_string(), bounds.right() - px(2.0))
+                }
+                _ => continue,
+            };
+            let check = matches!(token, Token::Todo { .. });
+            let run = TextRun {
+                len: label.len(),
+                font: gpui::font(if check { &t.ui_font } else { &t.prose_font }.clone()),
+                color: if check { t.accent_fg } else { t.ink_soft },
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let text_size = if check { px(11.0) } else { self.text_size };
+            let shaped = window
+                .text_system()
+                .shape_line(label.into(), text_size, &[run], None);
+            let origin = point(right - shaped.width(), rows.top());
+            margin.labels.push((shaped, origin, line_height));
+        }
+        margin
+    }
+
+    /// Lays out the blocks over this frame's text.
+    fn blocks(&mut self, window: &mut Window, cx: &mut App) -> Layer {
+        if self.shown.blocks.is_empty() || self.input.read(cx).value() != self.doc.body() {
+            self.hits.borrow_mut().clear();
+            return Layer::default();
+        }
+        let t = SetonTheme::get(cx);
+        let (paper, color) = ((self.paper)(t), t.fg);
+        if self.equation_color != color {
+            self.equation_color = color;
+            self.equations.borrow_mut().clear();
+        }
+        let beats = self.active_at.elapsed().as_millis() / BLINK.as_millis();
+        let blink = beats.is_multiple_of(2);
+        let input = self.input.clone();
+        let layer = input.update(cx, |input, cx| {
+            let equations = |tex: &str| {
+                self.equations
+                    .borrow_mut()
+                    .entry(tex.to_string())
+                    .or_insert_with(|| render_equation(tex, self.text_size, color))
+                    .clone()
+            };
+            let page = Page {
+                input,
+                doc: &self.doc,
+                view: &self.shown,
+                text_size: self.text_size,
+                paper,
+                caret: (self.focused && self.selection.is_empty() && blink)
+                    .then_some(self.selection.start),
+                selection: self.selection.clone(),
+                equations: &equations,
+            };
+            Layer::new(&page, window, cx)
+        });
+        let mut layer = layer;
+        *self.hits.borrow_mut() = std::mem::take(&mut layer.hits);
+        layer
     }
 
     fn toggle_todo(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -321,6 +556,74 @@ impl LiveEditor {
             window,
             cx,
         );
+    }
+}
+
+/// The view's tokens for the text box. One it can't draw as a unit stays as
+/// source, which takes trying them one by one.
+fn tokens(body: &str, view: &View) -> InputContent {
+    let token = |range: &Range<usize>, token: &Token| {
+        InlineToken::new(token_id(token), body[range.clone()].to_string())
+            .with_label(token_label(token))
+    };
+    let empty = || Ok(InputContent::new(body.to_string()));
+    view.tokens
+        .iter()
+        .fold(empty(), |content, (range, kind)| {
+            content.and_then(|c| c.with_token(range.clone(), token(range, kind)))
+        })
+        .unwrap_or_else(|_: InlineTokenError| {
+            let mut content = InputContent::new(body.to_string());
+            for (range, kind) in &view.tokens {
+                if let Ok(with) = content
+                    .clone()
+                    .with_token(range.clone(), token(range, kind))
+                {
+                    content = with;
+                }
+            }
+            content
+        })
+}
+
+/// Everything but the bold text, if there is any (see [`LiveEditor::has_bold`]).
+fn regular_text(view: &View, len: usize) -> Vec<Range<usize>> {
+    let mut bold: Vec<Range<usize>> = view
+        .styles
+        .iter()
+        .filter(|(_, style)| *style == Style::Inline(InlineStyle::Bold))
+        .map(|(range, _)| range.clone())
+        .collect();
+    if bold.is_empty() {
+        return bold;
+    }
+    bold.sort_by_key(|range| range.start);
+    let mut regular = Vec::with_capacity(bold.len() + 1);
+    let mut at = 0;
+    for range in bold.into_iter().chain(std::iter::once(len..len)) {
+        if at < range.start {
+            regular.push(at..range.start);
+        }
+        at = at.max(range.end);
+    }
+    regular
+}
+
+/// What hangs left of the text.
+#[derive(Default)]
+struct Margin {
+    boxes: Vec<PaintQuad>,
+    labels: Vec<(ShapedLine, Point<Pixels>, Pixels)>,
+}
+
+impl Margin {
+    fn paint(self, window: &mut Window, cx: &mut App) {
+        for quad in self.boxes {
+            window.paint_quad(quad);
+        }
+        for (label, origin, line_height) in &self.labels {
+            let _ = label.paint(*origin, *line_height, TextAlign::Left, None, window, cx);
+        }
     }
 }
 
@@ -355,63 +658,33 @@ fn render_token(t: &SetonTheme, token: &InlineTokenContext) -> impl IntoElement 
     let mut id = token.token().id().split(':');
     let kind = id.next().unwrap_or_default().to_string();
     let indent: f32 = id.next().and_then(|n| n.parse().ok()).unwrap_or(0.0);
-    let done = id.next() == Some("true");
     let line = token.line_height();
-    let mut el = div().flex().items_center().h(line).flex_none();
-    if kind == "hidden" {
-        return el.w(px(0.0));
-    }
+    let el = div().flex().items_center().h(line).flex_none();
     let label = token.token().label().clone();
     match kind.as_str() {
-        "code" => {
-            return el.child(
-                div()
-                    .px(px(4.0))
-                    .mx(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(t.hover)
-                    .font_family(t.mono_font.clone())
-                    .text_size(gpui::rems(0.95))
-                    .child(label),
-            );
-        }
-        "math" => return el.italic().child(label),
-        "image" => {
-            return el.child(
-                div()
-                    .px(px(6.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(t.hairline)
-                    .text_color(t.ink_soft)
-                    .text_size(t.small_size)
-                    .child(label),
-            );
-        }
-        _ => {}
-    }
-    el = el
-        .pl(px(indent * INDENT_WIDTH + 4.0))
-        .min_w(px(indent * INDENT_WIDTH + MARKER_WIDTH));
-    match kind.as_str() {
-        "todo" => el.child(
+        "code" => el.child(
             div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(14.0))
-                .rounded(px(3.0))
-                .border_1()
-                .border_color(t.muted)
-                .text_size(px(11.0))
-                .when(done, |el| {
-                    el.bg(t.accent)
-                        .border_color(t.accent)
-                        .text_color(t.accent_fg)
-                        .child("✓")
-                }),
+                .px(px(4.0))
+                .mx(px(1.0))
+                .rounded(px(4.0))
+                .bg(t.hover)
+                .font_family(t.mono_font.clone())
+                .text_size(gpui::rems(0.95))
+                .child(label),
         ),
-        _ => el.pr(px(6.0)).text_color(t.ink_soft).child(label),
+        "math" => el.italic().child(label),
+        "image" => el.child(
+            div()
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(t.hairline)
+                .text_color(t.ink_soft)
+                .text_size(t.small_size)
+                .child(label),
+        ),
+        // Markers are painted in the margin.
+        _ => el.w(px(indent * INDENT_WIDTH)),
     }
 }
 
@@ -466,12 +739,8 @@ impl Render for LiveEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use Direction::{Back, Forward};
         let t = SetonTheme::get(cx).clone();
-        let editor = cx.entity();
-        let input = self.input.clone();
-        let quotes = self.shown.quotes.clone();
-        let bar = t.muted;
-
-        let mut el = div().relative().size_full();
+        let (editor, fg) = (cx.entity(), t.fg);
+        let mut el = div().size_full().pl(self.gutter);
         el = on(el, cx, |this, _: &Backspace, window, cx| {
             this.edit(window, cx, |doc, sel| doc.delete(sel, Back, false))
         });
@@ -515,60 +784,66 @@ impl Render for LiveEditor {
             .on_action(cx.listener(|this, _: &SelectForward, _, cx| this.select(Forward, cx)))
             .capture_key_down(cx.listener(Self::on_key_down))
             .capture_any_mouse_down(cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .capture_any_mouse_up(cx.listener(|this, _, _, _| this.drag = None))
             .child(
-                Textarea::new(&self.input)
-                    .appearance(false)
-                    .h_full()
-                    .text_size(self.text_size)
-                    .line_height(self.line_height)
-                    .text_color(t.fg)
-                    .p_0()
-                    .token({
-                        let t = t.clone();
-                        move |token, _, _| render_token(&t, token)
-                    })
-                    .on_token_click(move |event, window, cx| {
-                        let range = event.range();
-                        let id = event.token().id().clone();
-                        editor.update(cx, |this, cx| {
-                            if id.starts_with("todo") {
-                                this.toggle_todo(range, window, cx);
-                            } else if matches!(id.as_ref(), "code" | "math" | "image") {
-                                // Open it for editing, not to be typed over.
-                                this.input.update(cx, |input, cx| {
-                                    input.set_selected_range(range.end..range.end, cx)
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        Textarea::new(&self.input)
+                            .appearance(false)
+                            .h_full()
+                            .text_size(self.text_size)
+                            .line_height(self.line_height)
+                            .text_color(fg)
+                            .p_0()
+                            .when(self.has_bold(), |el| el.font_weight(FontWeight::BOLD))
+                            .token(move |token, _, _| render_token(&t, token))
+                            .on_token_click(move |event, _, cx| {
+                                let range = event.range();
+                                let id = event.token().id().clone();
+                                editor.update(cx, |this, cx| {
+                                    if matches!(id.as_ref(), "code" | "math" | "image") {
+                                        // Open it for editing, not to be typed over.
+                                        this.input.update(cx, |input, cx| {
+                                            input.set_selected_range(range.end..range.end, cx)
+                                        });
+                                    }
                                 });
-                            }
-                        });
-                    }),
-            )
-            // After the text box, whose layout this frame it reads.
-            .child(
-                canvas(
-                    move |_, _, cx| {
-                        let input = input.read(cx);
-                        quotes
-                            .iter()
-                            .filter_map(|(row, depth)| Some((input.row_bounds(*row)?, *depth)))
-                            .collect::<Vec<_>>()
-                    },
-                    move |_, rows, window, _| {
-                        for (row, depth) in rows {
-                            for level in 0..depth {
-                                let x = row.left() - px(QUOTE_GAP + QUOTE_STEP * level as f32);
-                                window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(x, row.top()),
-                                        size(px(2.0), row.size.height),
-                                    ),
-                                    bar,
-                                ));
-                            }
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
+                            }),
+                    )
+                    // After the text box, whose layout this frame they read.
+                    .child(
+                        canvas(
+                            {
+                                let editor = cx.entity();
+                                move |_, window, cx| {
+                                    editor.update(cx, |this, cx| this.margin(window, cx))
+                                }
+                            },
+                            |_, margin, window, cx| margin.paint(window, cx),
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
+                    .child(
+                        canvas(
+                            {
+                                let editor = cx.entity();
+                                move |_, window, cx| {
+                                    editor.update(cx, |this, cx| this.blocks(window, cx))
+                                }
+                            },
+                            |bounds, layer, window, cx| layer.paint(bounds, window, cx),
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
             )
     }
 }
@@ -578,8 +853,10 @@ pub(crate) fn live_editor<V: 'static>(
     input: &Entity<TextareaState>,
     text_size: Pixels,
     line_height: impl Into<DefiniteLength>,
+    paper: fn(&SetonTheme) -> Hsla,
+    gutter: Pixels,
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> Entity<LiveEditor> {
-    cx.new(|cx| LiveEditor::new(input, text_size, line_height, window, cx))
+    cx.new(|cx| LiveEditor::new(input, text_size, line_height, paper, gutter, window, cx))
 }
