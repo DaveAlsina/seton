@@ -11,7 +11,7 @@ use gpui::{
     ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage,
     StyledText, Window, anchored, deferred, div, img, px, relative,
 };
-use gpui_component::input::{Input, Textarea};
+use gpui_component::input::Input;
 use seton_core::logic::contexts::{DraftCaptureContext, DraftImage, url_display_host};
 use seton_core::logic::format::format_history_timestamp;
 use seton_core::logic::memory::{NoteRelation, RecallGrade};
@@ -246,7 +246,7 @@ impl SetonShell {
         // ── prose ───────────────────────────────────────────────────────
         let body = self.draft(cx).read(cx).body().to_string();
         let body_empty = body.trim().is_empty();
-        let prose = with_formatting(div().key_context("Editor"), &self.editor_input)
+        let prose = with_formatting(div().key_context("Editor"), &self.editor)
             .relative()
             .flex_1()
             .min_h_0()
@@ -264,14 +264,7 @@ impl SetonShell {
                     .child(if reading {
                         self.render_preview(&t, &body, window, cx)
                     } else {
-                        Textarea::new(&self.editor_input)
-                            .appearance(false)
-                            .h_full()
-                            .text_size(t.prose_size)
-                            .line_height(relative(1.7))
-                            .text_color(t.fg)
-                            .p_0()
-                            .into_any_element()
+                        self.editor.clone().into_any_element()
                     }),
             );
 

@@ -22,7 +22,7 @@ pub enum InlineStyle {
 }
 
 impl InlineStyle {
-    fn open(self) -> &'static str {
+    pub(super) fn open(self) -> &'static str {
         match self {
             Self::Bold => "**",
             Self::Italic => "*",
@@ -31,7 +31,7 @@ impl InlineStyle {
         }
     }
 
-    fn close(self) -> &'static str {
+    pub(super) fn close(self) -> &'static str {
         match self {
             Self::Underline => "</u>",
             _ => self.open(),
@@ -82,6 +82,39 @@ impl MarkupEdit {
             text: String::new(),
             selection: to..to,
         }
+    }
+
+    /// The smallest edit that turns `old` into `new`.
+    pub(super) fn between(old: &str, new: &str, selection: Range<usize>) -> Self {
+        let mut start = old
+            .bytes()
+            .zip(new.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut tail = old[start..]
+            .bytes()
+            .rev()
+            .zip(new[start..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(old.len() - tail) || !new.is_char_boundary(new.len() - tail) {
+            tail -= 1;
+        }
+        Self {
+            range: start..old.len() - tail,
+            text: new[start..new.len() - tail].to_string(),
+            selection,
+        }
+    }
+
+    /// `body` with this edit made.
+    pub fn applied(&self, body: &str) -> String {
+        let mut new = body.to_string();
+        new.replace_range(self.range.clone(), &self.text);
+        new
     }
 
     pub fn changes_text(&self) -> bool {
@@ -179,29 +212,29 @@ fn finish(body: &str, mut edits: Vec<Edit>, selection: Range<usize>) -> Option<M
 /// An inline construct. `style: None` is one that must stay whole (code,
 /// links, images, math).
 #[derive(Clone, Debug, PartialEq)]
-struct Span {
-    style: Option<InlineStyle>,
-    outer: Range<usize>,
-    inner: Range<usize>,
+pub(super) struct Span {
+    pub(super) style: Option<InlineStyle>,
+    pub(super) outer: Range<usize>,
+    pub(super) inner: Range<usize>,
 }
 
 impl Span {
-    fn opener(&self) -> Range<usize> {
+    pub(super) fn opener(&self) -> Range<usize> {
         self.outer.start..self.inner.start
     }
 
-    fn closer(&self) -> Range<usize> {
+    pub(super) fn closer(&self) -> Range<usize> {
         self.inner.end..self.outer.end
     }
 }
 
 #[derive(Default)]
-struct Doc {
-    spans: Vec<Span>,
+pub(super) struct Doc {
+    pub(super) spans: Vec<Span>,
     /// Inline content of each paragraph, heading and table cell.
-    leaves: Vec<Range<usize>>,
+    pub(super) leaves: Vec<Range<usize>>,
     /// Blocks where Markdown has no effect.
-    verbatim: Vec<Range<usize>>,
+    pub(super) verbatim: Vec<Range<usize>>,
 }
 
 fn span_of(node: &Node) -> Range<usize> {
@@ -227,7 +260,7 @@ fn tag_of(node: &Node) -> Option<(bool, String)> {
 }
 
 impl Doc {
-    fn parse(body: &str) -> Self {
+    pub(super) fn parse(body: &str) -> Self {
         // The constructs read mode's renderer enables.
         let mut options = ParseOptions::gfm();
         options.constructs.math_text = true;
@@ -605,7 +638,7 @@ fn visible_text(body: &str, doc: &Doc) -> String {
         .collect()
 }
 
-fn is_word_char(c: char) -> bool {
+pub(super) fn is_word_char(c: char) -> bool {
     // Combining accents belong to the letter before them.
     c.is_alphanumeric() || c == '_' || ('\u{300}'..='\u{36f}').contains(&c)
 }
@@ -731,19 +764,19 @@ fn toggle_at_caret(body: &str, doc: &Doc, caret: usize, style: InlineStyle) -> O
 // ── quotes and lists ────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
-struct Line {
-    range: Range<usize>,
+pub(super) struct Line {
+    pub(super) range: Range<usize>,
     /// Every `>` prefix, e.g. `> > `. Empty when the line isn't quoted.
-    quote: Range<usize>,
+    pub(super) quote: Range<usize>,
     /// Just the outermost `> `.
     outer_quote: Range<usize>,
     /// List marker with its following space, after quote and indentation.
-    marker: Range<usize>,
+    pub(super) marker: Range<usize>,
     /// `Some` for numbered items.
-    number: Option<u64>,
+    pub(super) number: Option<u64>,
     /// Indentation between the quote prefix and the text or marker.
-    indent: usize,
-    blank: bool,
+    pub(super) indent: usize,
+    pub(super) blank: bool,
 }
 
 impl Line {
@@ -781,7 +814,7 @@ impl Line {
         }
     }
 
-    fn is_list(&self) -> bool {
+    pub(super) fn is_list(&self) -> bool {
         !self.marker.is_empty()
     }
 
@@ -834,7 +867,7 @@ fn list_marker(content: &str) -> (usize, Option<u64>) {
     }
 }
 
-fn lines(body: &str) -> Vec<Line> {
+pub(super) fn lines(body: &str) -> Vec<Line> {
     let mut start = 0;
     body.split('\n')
         .map(|text| {
