@@ -24,8 +24,8 @@ use gpui::{
 use gpui_component::input::{
     Backspace, Copy, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine, DeleteToNextWordEnd,
     DeleteToPreviousWordStart, Enter, IndentInline, InlineToken, InlineTokenContext,
-    InlineTokenError, InputContent, InputEvent, MoveLeft, MoveRight, MoveToPreviousWord,
-    OutdentInline, Paste, RopeExt, TextDecoration, Textarea, TextareaState,
+    InlineTokenError, InlineTokenSpan, InputContent, InputEvent, MoveLeft, MoveRight,
+    MoveToPreviousWord, OutdentInline, Paste, RopeExt, TextDecoration, Textarea, TextareaState,
 };
 use seton_core::logic::live::{Direction, LiveDoc, Style, Token, View};
 use seton_core::logic::markup::{InlineStyle, MarkupEdit};
@@ -139,8 +139,9 @@ impl LiveEditor {
         self.focused = focused;
 
         if edited {
-            let fix = caret.and_then(|caret| self.doc.after_typing(&text, caret));
-            self.doc = LiveDoc::parse(&text, caret);
+            let doc = LiveDoc::parse(&text, caret);
+            let fix = caret.and_then(|caret| self.doc.after_typing(&doc, caret));
+            self.doc = doc;
             if let Some(fix) = fix {
                 return self.apply(fix, window, cx);
             }
@@ -162,14 +163,32 @@ impl LiveEditor {
                 self.doc = LiveDoc::parse(&text, caret);
             }
         }
-        self.show(edited, cx);
+        self.show(edited, window, cx);
     }
 
     /// Makes an edit and shows the result.
     fn apply(&mut self, edit: MarkupEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            // Edits may split what is drawn as one token.
-            let _ = input.set_tokens(InputContent::new(input.value()), cx);
+            // The text box widens an edit, and a selection, to whole tokens.
+            let cuts = |at: usize| {
+                let ix = input.tokens().partition_point(|t| t.range().end <= at);
+                input.tokens().get(ix).is_some_and(|t| t.range().start < at)
+            };
+            let after = edit.range.start + edit.text.len();
+            let selection_cuts = |at: usize| {
+                if at <= edit.range.start {
+                    cuts(at)
+                } else {
+                    at >= after && cuts(at - after + edit.range.end)
+                }
+            };
+            if cuts(edit.range.start)
+                || cuts(edit.range.end)
+                || selection_cuts(edit.selection.start)
+                || selection_cuts(edit.selection.end)
+            {
+                let _ = input.set_tokens(InputContent::new(input.value()), cx);
+            }
             if edit.changes_text() {
                 let range = input.text().offset_to_offset_utf16(edit.range.start)
                     ..input.text().offset_to_offset_utf16(edit.range.end);
@@ -181,7 +200,7 @@ impl LiveEditor {
         self.selection = edit.selection;
         self.active_at = Instant::now();
         self.doc = LiveDoc::parse(&self.input.read(cx).value(), caret);
-        self.show(true, cx);
+        self.show(true, window, cx);
     }
 
     /// The text box wraps a line with hidden symbols as if all of it were in
@@ -195,7 +214,7 @@ impl LiveEditor {
             .any(|(_, style)| *style == Style::Inline(InlineStyle::Bold))
     }
 
-    fn show(&mut self, edited: bool, cx: &mut Context<Self>) {
+    fn show(&mut self, edited: bool, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.doc.view(self.selection.clone(), self.focused);
         let selection_split = self.input.read(cx).tokens().len() != view.tokens.len();
         if !edited && !selection_split && view == self.shown {
@@ -204,7 +223,8 @@ impl LiveEditor {
             return;
         }
         let body = self.doc.body();
-        let content = tokens(body, &view);
+        let content = (!shows(self.input.read(cx).tokens(), body, &view))
+            .then(|| tokens(body, &view, window, cx));
         let t = SetonTheme::get(cx);
         let mut styles: Vec<TextDecoration> = view
             .styles
@@ -221,7 +241,9 @@ impl LiveEditor {
             TextDecoration::new(range, regular)
         }));
         self.input.update(cx, |input, cx| {
-            if let Err(err) = input.set_tokens(content, cx) {
+            if let Some(content) = content
+                && let Err(err) = input.set_tokens(content, cx)
+            {
                 log::debug!("live view: {err:?}");
             }
             input.set_decorations(styles, cx);
@@ -559,31 +581,91 @@ impl LiveEditor {
     }
 }
 
-/// The view's tokens for the text box. One it can't draw as a unit stays as
-/// source, which takes trying them one by one.
-fn tokens(body: &str, view: &View) -> InputContent {
-    let token = |range: &Range<usize>, token: &Token| {
-        InlineToken::new(token_id(token), body[range.clone()].to_string())
-            .with_label(token_label(token))
-    };
-    let empty = || Ok(InputContent::new(body.to_string()));
-    view.tokens
-        .iter()
-        .fold(empty(), |content, (range, kind)| {
-            content.and_then(|c| c.with_token(range.clone(), token(range, kind)))
-        })
-        .unwrap_or_else(|_: InlineTokenError| {
-            let mut content = InputContent::new(body.to_string());
-            for (range, kind) in &view.tokens {
-                if let Ok(with) = content
-                    .clone()
-                    .with_token(range.clone(), token(range, kind))
-                {
-                    content = with;
-                }
+/// How much text [`tokens`] checks at a time.
+const TOKEN_CHUNK: usize = 2048;
+
+fn inline_token(body: &str, range: &Range<usize>, token: &Token) -> InlineToken {
+    InlineToken::new(token_id(token), body[range.clone()].to_string())
+        .with_label(token_label(token))
+}
+
+/// The view's tokens for the text box.
+///
+/// Adding a token makes the library walk the text from its start up to that
+/// token, which in a long note adds up to seconds. So a long note is put
+/// together from its end in a text box of its own, chunk by chunk: each new
+/// chunk goes in front, where its tokens are cheap to add, and pushes the
+/// finished ones along.
+fn tokens(body: &str, view: &View, window: &mut Window, cx: &mut App) -> InputContent {
+    let (mut end, mut last) = (body.len(), view.tokens.len());
+    if end <= TOKEN_CHUNK || last == 0 {
+        return with_tokens(InputContent::new(body.to_string()), body, 0, &view.tokens);
+    }
+    let bench = cx.new(|cx| TextareaState::new(window, cx));
+    while end > 0 {
+        let (start, first) = chunk_start(body, view, end);
+        let chunk = &view.tokens[first..last];
+        bench.update(cx, |bench, cx| {
+            bench.replace_text_in_range(Some(0..0), &body[start..end], window, cx);
+            bench.set_selected_range(0..0, cx);
+            let content = with_tokens(bench.content(), body, start, chunk);
+            if let Err(err) = bench.set_tokens(content, cx) {
+                log::debug!("live view: {err:?}");
             }
-            content
+        });
+        (end, last) = (start, first);
+    }
+    bench.read(cx).content()
+}
+
+/// Where the chunk that ends at `end` starts, and its first token: at a line
+/// start that no token runs across.
+fn chunk_start(body: &str, view: &View, end: usize) -> (usize, usize) {
+    let mut at = body.floor_char_boundary(end.saturating_sub(TOKEN_CHUNK));
+    loop {
+        at = body[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let first = view.tokens.partition_point(|(range, _)| range.end <= at);
+        match view.tokens.get(first) {
+            Some((range, _)) if range.start < at => at = range.start,
+            _ => return (at, first),
+        }
+    }
+}
+
+/// Adds tokens to `content`, which holds `body` from `start` on. One the text
+/// box can't draw as a unit stays as source, which takes trying them one by one.
+fn with_tokens(
+    content: InputContent,
+    body: &str,
+    start: usize,
+    tokens: &[(Range<usize>, Token)],
+) -> InputContent {
+    let add = |content: InputContent, (range, token): &(Range<usize>, Token)| {
+        content.with_token(
+            range.start - start..range.end - start,
+            inline_token(body, range, token),
+        )
+    };
+    tokens
+        .iter()
+        .try_fold(content.clone(), add)
+        .unwrap_or_else(|_: InlineTokenError| {
+            tokens.iter().fold(content, |content, token| {
+                add(content.clone(), token).unwrap_or(content)
+            })
         })
+}
+
+/// Whether the text box shows these tokens already: it moves them along with
+/// the text, so most typing changes nothing.
+fn shows(shown: &[InlineTokenSpan], body: &str, view: &View) -> bool {
+    shown.len() == view.tokens.len()
+        && shown
+            .iter()
+            .zip(&view.tokens)
+            .all(|(span, (range, token))| {
+                span.range() == *range && *span.token() == inline_token(body, range, token)
+            })
 }
 
 /// Everything but the bold text, if there is any (see [`LiveEditor::has_bold`]).
