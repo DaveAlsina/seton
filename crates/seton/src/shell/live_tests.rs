@@ -256,3 +256,39 @@ fn code_and_headings_are_edited_as_they_look(cx: &mut TestAppContext) {
     app.write("x");
     assert_eq!(app.text(), "# A Un **gran** día\nx|");
 }
+
+#[gpui::test]
+fn saved_notes_open_finished_and_enter_starts_writing(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.write("# Uno\n\nve `code`");
+    app.keys("secondary-s");
+    let draft = app.cx.read(|cx| app.shell.read(cx).draft(cx));
+    let saved = |cx: &gpui::App| draft.read(cx).editing_note_id().map(str::to_string);
+    for _ in 0..200 {
+        app.cx.run_until_parked();
+        if app.cx.read(saved).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let id = app.cx.read(saved).expect("saved");
+    app.keys("secondary-n");
+    assert_eq!(app.text(), "|");
+    let shell = app.shell.clone();
+    app.cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| shell.open_note(id, window, cx));
+    });
+    for _ in 0..200 {
+        if app.text() != "|" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // No caret yet, so nothing shows its source.
+    assert_eq!(app.seen(), "Uno\n\nve code");
+    app.write("x");
+    assert_eq!(app.text().replace('|', ""), "# Uno\n\nve `code`");
+    app.keys("enter end");
+    app.write("x");
+    assert!(app.text().contains('x'));
+}

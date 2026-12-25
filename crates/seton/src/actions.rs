@@ -28,7 +28,6 @@ actions!(
         ToggleSidebar,
         ToggleMargin,
         SuggestMarginalia,
-        TogglePreview,
         CloseOverlay,
         AcceptSuggestion,
         NextSuggestion,
@@ -163,8 +162,6 @@ pub fn bind_default_keys(cx: &mut App) {
         bind("secondary-b", ToggleSidebar, Some("Workspace"), cx),
         bind("secondary-m", ToggleMargin, Some("Workspace"), cx),
         bind("secondary-m", ToggleMargin, Some("Workspace > Input"), cx),
-        bind("secondary-e", TogglePreview, Some("Workspace"), cx),
-        bind("secondary-e", TogglePreview, Some("Workspace > Input"), cx),
         bind("secondary-b", ToggleSidebar, Some("Workspace > Input"), cx),
         bind("secondary-shift-e", ExportSelection, Some("Workspace"), cx),
         bind(
