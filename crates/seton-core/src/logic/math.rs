@@ -6,248 +6,10 @@ use crate::error::CoreError;
 
 const MAX_INLINE_TEX_DEPTH: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MathSegment {
-    Markdown(String),
-    Display(String),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MathSvgOptions {
     pub font_size_px: f32,
     pub color_rgb: u32,
-}
-
-/// Splits a note body into Markdown chunks and display-math blocks.
-///
-/// Display delimiters: `$$...$$` (may span lines) and `\[...\]`.
-/// Ignores delimiters inside fenced code blocks (```` ``` ```` / `~~~`), inline `` `code` ``,
-/// and escaped `\$`.
-pub fn split_display_math(body: &str) -> Vec<MathSegment> {
-    let bytes = body.as_bytes();
-    let mut segments = Vec::new();
-    let mut md_buf = String::new();
-    let mut i = 0;
-    let mut at_line_start = true;
-    let mut fence: Option<(u8, usize)> = None;
-
-    while i < bytes.len() {
-        if let Some((fence_ch, fence_len)) = fence {
-            let line_end = line_end_after(bytes, i);
-            md_buf.push_str(&body[i..line_end]);
-            if detect_fence_close(bytes, i, fence_ch, fence_len).is_some() {
-                fence = None;
-            }
-            i = line_end;
-            at_line_start = true;
-            continue;
-        }
-
-        if at_line_start && let Some((fence_ch, fence_len, line_end)) = detect_fence_open(bytes, i)
-        {
-            md_buf.push_str(&body[i..line_end]);
-            fence = Some((fence_ch, fence_len));
-            i = line_end;
-            at_line_start = true;
-            continue;
-        }
-
-        if bytes[i] == b'`' {
-            let tick_count = count_byte_run(bytes, i, b'`');
-            if let Some(end) = scan_inline_code_span(bytes, i, tick_count) {
-                md_buf.push_str(&body[i..end]);
-                at_line_start = bytes[end - 1] == b'\n';
-                i = end;
-            } else {
-                md_buf.push_str(&body[i..i + tick_count]);
-                at_line_start = false;
-                i += tick_count;
-            }
-            continue;
-        }
-
-        if bytes[i] == b'\\' {
-            if bytes.get(i + 1) == Some(&b'[') {
-                if let Some(close) = find_closing_bracket_math(bytes, i + 2) {
-                    let raw = body[i + 2..close].trim();
-                    if raw.is_empty() {
-                        md_buf.push_str(&body[i..close + 2]);
-                    } else {
-                        flush_markdown(&mut md_buf, &mut segments);
-                        segments.push(MathSegment::Display(raw.to_string()));
-                    }
-                    i = close + 2;
-                    at_line_start = false;
-                    continue;
-                }
-                md_buf.push_str(&body[i..i + 2]);
-                i += 2;
-                at_line_start = false;
-                continue;
-            }
-
-            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'$' | b'[' | b']' | b'`') {
-                md_buf.push_str(&body[i..i + 2]);
-                i += 2;
-                at_line_start = false;
-                continue;
-            }
-
-            md_buf.push('\\');
-            i += 1;
-            at_line_start = false;
-            continue;
-        }
-
-        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') {
-            if let Some(close) = find_closing_double_dollar(bytes, i + 2) {
-                let raw = body[i + 2..close].trim();
-                if raw.is_empty() {
-                    md_buf.push_str(&body[i..close + 2]);
-                } else {
-                    flush_markdown(&mut md_buf, &mut segments);
-                    segments.push(MathSegment::Display(raw.to_string()));
-                }
-                i = close + 2;
-                at_line_start = false;
-                continue;
-            }
-            md_buf.push_str("$$");
-            i += 2;
-            at_line_start = false;
-            continue;
-        }
-
-        let Some(ch) = body[i..].chars().next() else {
-            break;
-        };
-        md_buf.push(ch);
-        at_line_start = ch == '\n';
-        i += ch.len_utf8();
-    }
-
-    flush_markdown(&mut md_buf, &mut segments);
-    segments
-}
-
-/// Rewrites inline math `$...$` and `\(...\)` inside a Markdown chunk into readable Unicode,
-/// wrapped in `*...*` so it renders italic.
-///
-/// Currency heuristics: opening `$` must not be followed by whitespace, and closing `$` must not
-/// be preceded by whitespace or followed by a digit. Code fences, inline code spans, and `\$` are
-/// preserved untouched.
-pub fn inline_math_to_unicode(markdown: &str) -> String {
-    let bytes = markdown.as_bytes();
-    let mut out = String::with_capacity(markdown.len());
-    let mut i = 0;
-    let mut at_line_start = true;
-    let mut fence: Option<(u8, usize)> = None;
-
-    while i < bytes.len() {
-        if let Some((fence_ch, fence_len)) = fence {
-            let line_end = line_end_after(bytes, i);
-            out.push_str(&markdown[i..line_end]);
-            if detect_fence_close(bytes, i, fence_ch, fence_len).is_some() {
-                fence = None;
-            }
-            i = line_end;
-            at_line_start = true;
-            continue;
-        }
-
-        if at_line_start && let Some((fence_ch, fence_len, line_end)) = detect_fence_open(bytes, i)
-        {
-            out.push_str(&markdown[i..line_end]);
-            fence = Some((fence_ch, fence_len));
-            i = line_end;
-            at_line_start = true;
-            continue;
-        }
-
-        if bytes[i] == b'`' {
-            let tick_count = count_byte_run(bytes, i, b'`');
-            if let Some(end) = scan_inline_code_span(bytes, i, tick_count) {
-                out.push_str(&markdown[i..end]);
-                at_line_start = bytes[end - 1] == b'\n';
-                i = end;
-            } else {
-                out.push_str(&markdown[i..i + tick_count]);
-                at_line_start = false;
-                i += tick_count;
-            }
-            continue;
-        }
-
-        if bytes[i] == b'\\' {
-            if bytes.get(i + 1) == Some(&b'(') {
-                if let Some(close) = find_closing_paren_math(bytes, i + 2) {
-                    let inner = &markdown[i + 2..close];
-                    let rendered = tex_to_unicode(inner);
-                    if rendered.is_empty() {
-                        out.push_str(&markdown[i..close + 2]);
-                    } else {
-                        push_italic_math(&mut out, &rendered);
-                    }
-                    i = close + 2;
-                    at_line_start = false;
-                    continue;
-                }
-                out.push_str("\\(");
-                i += 2;
-                at_line_start = false;
-                continue;
-            }
-
-            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\\' | b'$' | b'(' | b')' | b'`') {
-                out.push_str(&markdown[i..i + 2]);
-                i += 2;
-                at_line_start = false;
-                continue;
-            }
-
-            out.push('\\');
-            i += 1;
-            at_line_start = false;
-            continue;
-        }
-
-        if bytes[i] == b'$' {
-            if bytes.get(i + 1) == Some(&b'$') {
-                let run = count_byte_run(bytes, i, b'$');
-                out.push_str(&markdown[i..i + run]);
-                i += run;
-                at_line_start = false;
-                continue;
-            }
-
-            if let Some(close) = find_closing_inline_dollar(markdown, i) {
-                let inner = &markdown[i + 1..close];
-                let rendered = tex_to_unicode(inner);
-                if rendered.is_empty() {
-                    out.push_str(&markdown[i..close + 1]);
-                } else {
-                    push_italic_math(&mut out, &rendered);
-                }
-                i = close + 1;
-                at_line_start = false;
-                continue;
-            }
-
-            out.push('$');
-            i += 1;
-            at_line_start = false;
-            continue;
-        }
-
-        let Some(ch) = markdown[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        at_line_start = ch == '\n';
-        i += ch.len_utf8();
-    }
-
-    out
 }
 
 /// Renders TeX to a standalone SVG whose glyphs are `<path>` outlines (no `<text>`, no external
@@ -427,14 +189,6 @@ fn rewrite_svg_root_px(
 // =============================================================================
 // Markdown scanning helpers (fenced code, inline code spans, math delimiters)
 // =============================================================================
-
-fn flush_markdown(buf: &mut String, segments: &mut Vec<MathSegment>) {
-    if !buf.trim().is_empty() {
-        segments.push(MathSegment::Markdown(std::mem::take(buf)));
-    } else {
-        buf.clear();
-    }
-}
 
 fn line_end_after(bytes: &[u8], pos: usize) -> usize {
     let mut k = pos;
@@ -623,19 +377,6 @@ fn find_closing_inline_dollar(markdown: &str, open_pos: usize) -> Option<usize> 
         }
     }
     None
-}
-
-fn push_italic_math(out: &mut String, unicode: &str) {
-    out.push('*');
-    for ch in unicode.chars() {
-        // Avoid ASCII `*` breaking the enclosing Markdown `*...*` italic span.
-        if ch == '*' {
-            out.push('∗');
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('*');
 }
 
 // =============================================================================
@@ -1196,26 +937,41 @@ fn to_subscript_char(ch: char) -> Option<char> {
 mod tests {
     use super::*;
 
-    // ---- split_display_math ----
+    // ---- math_spans ----
 
-    #[test]
-    fn splits_multiline_double_dollar_and_bracket_display_math() {
-        let body = "Intro paragraph.\n\n$$\n\\frac{a}{b}\n$$\n\nMiddle \\[x^2 + y^2\\] outro.";
-        let segments = split_display_math(body);
-        assert_eq!(
-            segments,
-            vec![
-                MathSegment::Markdown("Intro paragraph.\n\n".into()),
-                MathSegment::Display(r"\frac{a}{b}".into()),
-                MathSegment::Markdown("\n\nMiddle ".into()),
-                MathSegment::Display("x^2 + y^2".into()),
-                MathSegment::Markdown(" outro.".into()),
-            ]
-        );
+    /// `(tex, display)` of every equation found.
+    fn found(body: &str) -> Vec<(String, bool)> {
+        math_spans(body)
+            .into_iter()
+            .map(|s| (s.tex, s.display))
+            .collect()
+    }
+
+    /// The body with inline equations as they read.
+    fn unicode(body: &str) -> String {
+        let mut out = body.to_string();
+        for span in math_spans(body).into_iter().rev() {
+            if let Some(text) = inline_tex(&span.tex).filter(|_| !span.display) {
+                out.replace_range(span.range, &format!("*{text}*"));
+            }
+        }
+        out
     }
 
     #[test]
-    fn ignores_display_delimiters_in_code_fences_and_inline_code() {
+    fn finds_multiline_double_dollar_and_bracket_display_math() {
+        let body = "Intro paragraph.\n\n$$\n\\frac{a}{b}\n$$\n\nMiddle \\[x^2 + y^2\\] outro.";
+        let spans = math_spans(body);
+        assert_eq!(
+            found(body),
+            [(r"\frac{a}{b}".into(), true), ("x^2 + y^2".into(), true)]
+        );
+        assert_eq!(&body[spans[0].range.clone()], "$$\n\\frac{a}{b}\n$$");
+        assert_eq!(&body[spans[1].range.clone()], r"\[x^2 + y^2\]");
+    }
+
+    #[test]
+    fn ignores_delimiters_in_code_fences_and_inline_code() {
         let body = concat!(
             "Inline `$$not math$$` and ``\\[also not\\]``.\n\n",
             "```tex\n",
@@ -1225,66 +981,29 @@ mod tests {
             "~~~\n$$tilde fence$$\n~~~\n\n",
             "$$real$$\n",
         );
-        let segments = split_display_math(body);
-        assert_eq!(segments.len(), 2);
-        match &segments[0] {
-            MathSegment::Markdown(md) => {
-                assert!(md.contains("`$$not math$$`"));
-                assert!(md.contains("\\frac{1}{2}"));
-                assert!(md.contains("$$tilde fence$$"));
-            }
-            other => panic!("expected Markdown, got {other:?}"),
-        }
-        assert_eq!(segments[1], MathSegment::Display("real".into()));
+        assert_eq!(found(body), [("real".into(), true)]);
     }
 
     #[test]
-    fn ignores_escaped_dollar_in_split() {
-        let escaped_only = r"Costs \$5 and \$$not display\$$";
+    fn ignores_escaped_dollars() {
+        let escaped = found(r"Costs \$5 and \$$not display\$$");
+        assert!(escaped.iter().all(|(_, display)| !display));
+        assert_eq!(found(r"Prefix \$5 and \\$$real$$"), [("real".into(), true)]);
         assert_eq!(
-            split_display_math(escaped_only),
-            vec![MathSegment::Markdown(escaped_only.into())]
+            found(r"Before $$a + \$5$$ after"),
+            [(r"a + \$5".into(), true)]
         );
-
-        let escaped_backslash_before_display = r"Prefix \$5 and \\$$real$$";
-        assert_eq!(
-            split_display_math(escaped_backslash_before_display),
-            vec![
-                MathSegment::Markdown(r"Prefix \$5 and \\".into()),
-                MathSegment::Display("real".into()),
-            ]
-        );
-
-        let escaped_inside_display = r"Before $$a + \$5$$ after";
-        assert_eq!(
-            split_display_math(escaped_inside_display),
-            vec![
-                MathSegment::Markdown("Before ".into()),
-                MathSegment::Display(r"a + \$5".into()),
-                MathSegment::Markdown(" after".into()),
-            ]
-        );
+        assert_eq!(found("Unclosed $$x + 1"), []);
     }
-
-    #[test]
-    fn keeps_unclosed_display_delimiter_as_markdown() {
-        let body = "Unclosed $$x + 1";
-        assert_eq!(
-            split_display_math(body),
-            vec![MathSegment::Markdown(body.into())]
-        );
-    }
-
-    // ---- inline_math_to_unicode ----
 
     #[test]
     fn converts_inline_sub_superscripts_greek_and_operators() {
         assert_eq!(
-            inline_math_to_unicode(r"We have $x^2 + \alpha_i \oplus k$ here."),
+            unicode(r"We have $x^2 + \alpha_i \oplus k$ here."),
             "We have *x² + αᵢ ⊕ k* here."
         );
         assert_eq!(
-            inline_math_to_unicode(r"And \(\forall x \in \mathbb{R}, x \le \infty\)."),
+            unicode(r"And \(\forall x \in \mathbb{R}, x \le \infty\)."),
             "And *∀ x ∈ ℝ, x ≤ ∞*."
         );
     }
@@ -1292,37 +1011,31 @@ mod tests {
     #[test]
     fn converts_inline_fallbacks_without_panicking() {
         assert_eq!(
-            inline_math_to_unicode(r"Ratio $\frac{a}{b}$ and root $\sqrt{x^2 + 1}$."),
+            unicode(r"Ratio $\frac{a}{b}$ and root $\sqrt{x^2 + 1}$."),
             "Ratio *(a)/(b)* and root *√(x² + 1)*."
         );
         assert_eq!(
-            inline_math_to_unicode(r"Cube root $\sqrt[3]{x}$, product $a * b$, vector $\vec{v}$."),
-            "Cube root *³√(x)*, product *a ∗ b*, vector *v\u{20D7}*."
+            unicode(r"Cube root $\sqrt[3]{x}$, vector $\vec{v}$."),
+            "Cube root *³√(x)*, vector *v\u{20D7}*."
         );
         // Malformed / deeply nested input must never panic.
         let deep = format!("${}x{}$", "{".repeat(120), "}".repeat(120));
-        let rendered = inline_math_to_unicode(&deep);
-        assert!(rendered.starts_with('*') && rendered.ends_with('*'));
-        let unclosed = inline_math_to_unicode(r"$\frac{a$ and $\unknowncmd{x}$");
-        assert!(!unclosed.is_empty());
+        assert_eq!(found(&deep).len(), 1);
+        assert!(!unicode(&deep).is_empty());
+        assert!(!unicode(r"$\frac{a$ and $\unknowncmd{x}$").is_empty());
     }
 
     #[test]
     fn leaves_currency_escaped_dollars_and_code_untouched() {
-        assert_eq!(
-            inline_math_to_unicode("It costs $5 and $10, or $5-$10, or $ 5 and $ 10."),
-            "It costs $5 and $10, or $5-$10, or $ 5 and $ 10."
-        );
-        assert_eq!(
-            inline_math_to_unicode("Costs $5 for $x^2$."),
-            "Costs $5 for *x²*."
-        );
-        assert_eq!(
-            inline_math_to_unicode(r"Escaped \$x^2\$ and code `$x^2$` stay literal."),
-            r"Escaped \$x^2\$ and code `$x^2$` stay literal."
-        );
+        for text in [
+            "It costs $5 and $10, or $5-$10, or $ 5 and $ 10.",
+            r"Escaped \$x^2\$ and code `$x^2$` stay literal.",
+        ] {
+            assert_eq!(unicode(text), text);
+        }
+        assert_eq!(unicode("Costs $5 for $x^2$."), "Costs $5 for *x²*.");
         let fenced = "```\n$x^2$\n```\n$x^2$";
-        assert_eq!(inline_math_to_unicode(fenced), "```\n$x^2$\n```\n*x²*");
+        assert_eq!(unicode(fenced), "```\n$x^2$\n```\n*x²*");
     }
 
     // ---- render_display_math_svg ----

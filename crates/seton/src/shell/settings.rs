@@ -160,7 +160,6 @@ impl SetonShell {
                 vec![
                     ("Save note", shortcut("Enter")),
                     ("New note", shortcut("N")),
-                    ("Write / Read (Markdown)", shortcut("E")),
                     ("Add tag or link", shortcut("T")),
                     ("Attach image", shortcut("Shift+I")),
                     ("Export selected", shortcut("Shift+E")),

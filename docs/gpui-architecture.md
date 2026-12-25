@@ -54,7 +54,10 @@ When redesigning the UI, **primarily replace `crates/seton/src/shell/` and `crat
 - `mod.rs` — `SetonShell` root view: input buffers, state subscriptions, action handlers, toast.
 - `sidebar.rs` — index rail: wordmark, search, recent / tag-filtered / day-filtered / FTS results, selection + export.
 - `editor.rs` — writing column, status line, context dock (tags, links, image thumbnails, suggestion belt).
-- `formatting.rs` — keyboard-only Markdown formatting (bold, lists, quotes…) for the main editor and quick capture; the text logic is `seton-core/src/logic/markup.rs`.
+- `live.rs` — `LiveEditor`, the note editor used by the main window and quick capture. One `Textarea` holds the Markdown source; after every change `LiveEditor::sync` asks `seton-core/src/logic/live.rs` how the note looks and applies it (hidden symbols and inline code as tokens, styles as decorations, list markers and quote bars in the gutter). It captures the text box's own editing actions so that Backspace, Enter, arrows, copy… act on what is visible. Change the note's text through `LiveEditor::edit`, not on the `TextareaState` directly.
+- `blocks.rs` — blocks painted over their source lines: headings and code (edited in place, with their own caret), equations, tables, rules and images (source shown while the caret is inside).
+- `formatting.rs` — keyboard-only Markdown formatting (bold, lists, quotes…); the text logic is `seton-core/src/logic/markup.rs`.
+- `live_tests.rs` — types into the real window to test all of the above together.
 - `graph.rs` — concept map (ringed co-occurrence layout on a canvas) + explorer panel driving the AND-filter.
 - `calendar.rs` — month grid (ink-dot density per day, prev/next/Today) driving the rail's day filter.
 - `settings.rs` — settings drawer (analysis toggle, URL title refresh, tag rename, shortcuts, vault path).

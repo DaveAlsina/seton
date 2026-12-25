@@ -103,7 +103,15 @@ impl CaptureView {
             }
             state
         });
-        let body = live_editor(&body_input, px(17.0), relative(1.55), |t| t.raised, px(32.0), window, cx);
+        let body = live_editor(
+            &body_input,
+            px(17.0),
+            relative(1.55),
+            |t| t.raised,
+            px(32.0),
+            window,
+            cx,
+        );
         let context_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tag or link…"));
 
         let mut subscriptions = Vec::new();

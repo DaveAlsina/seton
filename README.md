@@ -11,7 +11,7 @@ A fast, local-first desktop note-taking app built with Rust and [GPUI](https://w
 
 - **Local-first storage** — SQLite + FTS5 full-text search, stored locally on your machine.
 - **Rich contexts** — attach tags, URLs (with background title fetching), and images to any note.
-- **Markdown & math** — write in Markdown and toggle read mode (`Ctrl/⌘+E`) with syntax-highlighted code blocks and LaTeX math.
+- **Markdown & math, live** — notes are plain Markdown but look finished as you type: headings, lists, tables, code blocks and LaTeX math, with the symbols out of sight.
 - **Multiple views** — instant search, tag co-occurrence graph, calendar density grid, and Markdown export.
 - **Quick-capture overlay** — run `seton capture` (great on a global shortcut) to jot down a note from anywhere.
 
@@ -133,7 +133,8 @@ seton --help           # Show all CLI flags
 | `Ctrl/⌘ + N` | New note |
 | `Ctrl/⌘ + K` | Search notes |
 | `Ctrl/⌘ + T` | Add tag or URL context |
-| `Ctrl/⌘ + E` | Toggle Markdown read mode (`Enter` to edit) |
+| `Enter` | Start writing in the open note |
+| `Ctrl/⌘ + click` | Open a link in a note |
 | `Ctrl/⌘ + \` | Show / hide the notes rail |
 | `Ctrl/⌘ + G` | Toggle concept graph |
 | `Ctrl/⌘ + D` | Toggle calendar |
@@ -141,7 +142,7 @@ seton --help           # Show all CLI flags
 
 ### Formatting Shortcuts
 
-These work while writing, on the selection or on the word (or line) at the caret. Press again to undo the format. They write plain Markdown, rendered in read mode.
+These work while writing, on the selection or on the word (or line) at the caret. Press again to undo the format. Notes are saved as plain Markdown; typing the symbols yourself works too.
 
 | Shortcut | Format | Written as |
 | --- | --- | --- |
@@ -152,6 +153,8 @@ These work while writing, on the selection or on the word (or line) at the caret
 | `Ctrl/⌘ + Shift + B` | Quote | `> text` |
 | `Ctrl/⌘ + Shift + L` | Bulleted list | `- text` |
 | `Ctrl/⌘ + Shift + O` | Numbered list | `1. text` |
+
+`Enter` continues a list and leaves it from an empty item; `Tab` and `Shift + Tab` nest items. Links, code and equations show their source while the caret is in them.
 
 ### Data Directory
 

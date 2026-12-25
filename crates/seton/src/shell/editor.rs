@@ -111,7 +111,6 @@ impl SetonShell {
             .is_some()
             .then(|| excerpt(draft.body(), 900));
         let armed_delete = editing_id.is_some() && self.pending_delete == editing_id;
-        let reading = self.preview;
 
         let docked = self.margin_docked(&t, window);
         let drawer = !self.margin_fits(&t, window) && self.margin_peek;
@@ -189,7 +188,6 @@ impl SetonShell {
             }));
 
         let rail_toggle = self.render_rail_toggle(window, cx);
-        let mode_switch = self.render_mode_switch(&t, cx);
         let top = div()
             .flex()
             .flex_none()
@@ -204,7 +202,6 @@ impl SetonShell {
                     .gap(px(14.0))
                     .children(rail_toggle)
                     .child(mode_label)
-                    .child(mode_switch)
                     .child(status),
             )
             .child(
@@ -259,18 +256,13 @@ impl SetonShell {
                     .absolute()
                     .top(px(28.0))
                     .bottom(px(12.0))
-                    .when(reading, |el| el.left(px(32.0)))
-                    .when(!reading, |el| el.left_0())
+                    .left_0()
                     .right(px(32.0))
-                    .child(if reading {
-                        self.render_preview(&t, &body, window, cx)
-                    } else {
-                        self.editor.clone().into_any_element()
-                    }),
+                    .child(self.editor.clone()),
             );
 
         // ── writing footer: count, a whisper of how tagging works, save ──
-        let hint = (!reading && tagless).then(|| {
+        let hint = tagless.then(|| {
             meta(&t).text_color(t.faint).child(if body_empty {
                 "Write freely. Type #word to tag in passing."
             } else {
@@ -310,19 +302,19 @@ impl SetonShell {
                         .flex_none()
                         .items_center()
                         .gap(px(2.0))
-                        .when(!reading, |el| {
-                            el.child(ghost_button(&t, "attach-image", "Attach").on_click(
-                                cx.listener(|this, _, window, cx| {
+                        .child(
+                            ghost_button(&t, "attach-image", "Attach").on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.on_attach_image(&AttachImage, window, cx);
-                                }),
-                            ))
-                            .child(ghost_button(&t, "paste-image", "Paste image").on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.on_paste_image(&PasteImage, window, cx);
-                                }),
-                            ))
-                            .child(div().w(px(10.0)))
-                        })
+                                },
+                            )),
+                        )
+                        .child(ghost_button(&t, "paste-image", "Paste image").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.on_paste_image(&PasteImage, window, cx);
+                            }),
+                        ))
+                        .child(div().w(px(10.0)))
                         .child(
                             primary_button(&t, "save-note", "Save")
                                 .when(saving, |el| el.opacity(0.6))
@@ -422,7 +414,6 @@ impl SetonShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let reading = self.preview;
         let tags = self.render_tags_section(t, &m, window, cx);
         let refs = self.render_refs_section(t, &m, cx);
         let plates = self.render_plates_section(t, &m, cx);
@@ -443,11 +434,7 @@ impl SetonShell {
                 .text_size(t.small_size)
                 .line_height(relative(1.55))
                 .text_color(t.muted)
-                .child(if reading {
-                    "Press Alt+S (✦ Suggest) to check older notes, spot conflicts, or recall related ideas."
-                } else {
-                    "Type #word for tags, paste links, or press Alt+S (✦ Suggest) to check older notes, recall ideas, and compare conflicts."
-                })
+                .child("Type #word for tags, paste links, or press Alt+S (✦ Suggest) to check older notes, recall ideas, and compare conflicts.")
         });
 
         let header = div()
@@ -570,7 +557,6 @@ impl SetonShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let reading = self.preview;
         let armed_ix = m.armed_last.then(|| m.contexts.len().saturating_sub(1));
         let mut pills: Vec<AnyElement> = Vec::new();
 
@@ -597,16 +583,15 @@ impl SetonShell {
                             .child(div().text_color(t.accent).child("#"))
                             .child(div().min_w_0().truncate().child(label.clone())),
                     )
-                    .when(!reading, |el| {
-                        el.child(chip_divider(t)).child(
-                            chip_button(t, ("tag-x", ix), group, ChipAction::Remove).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.draft(cx).update(cx, |d, cx| d.remove_context(ix, cx));
-                                }),
-                            ),
-                        )
-                    })
+                    .child(chip_divider(t))
+                    .child(
+                        chip_button(t, ("tag-x", ix), group, ChipAction::Remove).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.draft(cx).update(cx, |d, cx| d.remove_context(ix, cx));
+                            }),
+                        ),
+                    )
                     .into_any_element(),
             );
         }
@@ -670,9 +655,8 @@ impl SetonShell {
                 .child("¶ written in prose — kept on save")
         });
 
-        // Ghosts: what the prose seems to be about. Hidden while reading so
-        // nothing in Read mode can change the note.
-        let ghosts = (!reading && !m.ghosts.is_empty()).then(|| {
+        // Ghosts: what the prose seems to be about.
+        let ghosts = (!m.ghosts.is_empty()).then(|| {
             let rows = m.ghosts.iter().enumerate().map(|(ix, g)| {
                 let group = SharedString::from(format!("ghost-{ix}"));
                 let reason = match &g.reason {
@@ -751,7 +735,7 @@ impl SetonShell {
         let attached_any = !m.contexts.is_empty();
         let sticky = m.sticky;
         let (fg, accent) = (t.fg, t.accent);
-        let header_controls = (!reading).then(|| {
+        let header_controls = {
             div()
                 .flex()
                 .items_center()
@@ -807,11 +791,11 @@ impl SetonShell {
                             .child("clear"),
                     )
                 })
-        });
+        };
 
-        let composer = (!reading).then(|| self.render_margin_composer(t, m, window, cx));
+        let composer = self.render_margin_composer(t, m, window, cx);
         // One click to the Ctrl+T checklist, for picking several tags at once.
-        let picker = (!reading).then(|| {
+        let picker = {
             let (faint, fg, hover) = (t.faint, t.fg, t.hover);
             div()
                 .id("margin-pick-tags")
@@ -832,7 +816,7 @@ impl SetonShell {
                 }))
                 .child("Pick from all tags…")
                 .child(kbd(t, shortcut("T")))
-        });
+        };
 
         let tag_count = m
             .contexts
@@ -841,20 +825,17 @@ impl SetonShell {
             .count()
             + m.inline_tags.len();
         section(t, "i.", "Tags", (tag_count > 0).then_some(tag_count))
-            .map(|el| match header_controls {
-                Some(controls) => el.child(
-                    div()
-                        .absolute()
-                        .top(px(-3.0))
-                        .right(px(MARGIN_PAD - 7.0))
-                        .child(controls),
-                ),
-                None => el,
-            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-3.0))
+                    .right(px(MARGIN_PAD - 7.0))
+                    .child(header_controls),
+            )
             .children(pill_flow)
             .children(inline_caption)
-            .children(composer)
-            .children(picker)
+            .child(composer)
+            .child(picker)
             .children(ghosts)
             .into_any_element()
     }
@@ -971,7 +952,6 @@ impl SetonShell {
         m: &MarginModel,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let reading = self.preview;
         let armed_ix = m.armed_last.then(|| m.contexts.len().saturating_sub(1));
         let mut cards: Vec<AnyElement> = Vec::new();
 
@@ -1059,20 +1039,17 @@ impl SetonShell {
                                         this.copy_url(&copy, cx);
                                     })),
                             )
-                            .when(!reading, |el| {
-                                el.child(
-                                    chip_button(t, ("ref-x", ix), group, ChipAction::Remove)
-                                        .opacity(0.0)
-                                        .group_hover(SharedString::from(format!("ref-{ix}")), |s| {
-                                            s.opacity(1.0)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.draft(cx)
-                                                .update(cx, |d, cx| d.remove_context(ix, cx));
-                                        })),
-                                )
-                            }),
+                            .child(
+                                chip_button(t, ("ref-x", ix), group, ChipAction::Remove)
+                                    .opacity(0.0)
+                                    .group_hover(SharedString::from(format!("ref-{ix}")), |s| {
+                                        s.opacity(1.0)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.draft(cx).update(cx, |d, cx| d.remove_context(ix, cx));
+                                    })),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -1125,29 +1102,27 @@ impl SetonShell {
                                 el.child(meta(t).text_color(t.faint).truncate().child(path))
                             }),
                     )
-                    .when(!reading, |el| {
-                        el.child(
-                            div()
-                                .id(("prose-ref-pin", ix))
-                                .flex_none()
-                                .h(px(20.0))
-                                .px(px(7.0))
-                                .flex()
-                                .items_center()
-                                .rounded(px(999.0))
-                                .border_1()
-                                .border_color(t.hairline)
-                                .font_family(t.mono_font.clone())
-                                .text_size(px(10.5))
-                                .text_color(t.muted)
-                                .hover(move |s| s.text_color(fg).border_color(rule))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.attach_prose_url(pin.clone(), cx);
-                                }))
-                                .child("pin"),
-                        )
-                    })
+                    .child(
+                        div()
+                            .id(("prose-ref-pin", ix))
+                            .flex_none()
+                            .h(px(20.0))
+                            .px(px(7.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(t.hairline)
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(10.5))
+                            .text_color(t.muted)
+                            .hover(move |s| s.text_color(fg).border_color(rule))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.attach_prose_url(pin.clone(), cx);
+                            }))
+                            .child("pin"),
+                    )
                     .into_any_element(),
             );
         }
@@ -1174,7 +1149,6 @@ impl SetonShell {
         m: &MarginModel,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let reading = self.preview;
         let armed_ix = m.armed_last.then(|| m.contexts.len().saturating_sub(1));
         let mut plates: Vec<AnyElement> = Vec::new();
 
@@ -1221,32 +1195,30 @@ impl SetonShell {
                     .when(armed, |el| {
                         el.child(div().absolute().inset_0().bg(t.danger_soft))
                     })
-                    .when(!reading, |el| {
-                        el.child(
-                            div()
-                                .id(("plate-x", ix))
-                                .absolute()
-                                .top(px(4.0))
-                                .right(px(4.0))
-                                .size(px(18.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(999.0))
-                                .bg(if armed { t.danger } else { t.fg })
-                                .text_color(t.bg)
-                                .text_size(px(11.0))
-                                .cursor_pointer()
-                                .when(!armed, |el| {
-                                    el.opacity(0.0).group_hover(group, |s| s.opacity(1.0))
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.draft(cx).update(cx, |d, cx| d.remove_context(ix, cx));
-                                }))
-                                .child("×"),
-                        )
-                    })
+                    .child(
+                        div()
+                            .id(("plate-x", ix))
+                            .absolute()
+                            .top(px(4.0))
+                            .right(px(4.0))
+                            .size(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(999.0))
+                            .bg(if armed { t.danger } else { t.fg })
+                            .text_color(t.bg)
+                            .text_size(px(11.0))
+                            .cursor_pointer()
+                            .when(!armed, |el| {
+                                el.opacity(0.0).group_hover(group, |s| s.opacity(1.0))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.draft(cx).update(cx, |d, cx| d.remove_context(ix, cx));
+                            }))
+                            .child("×"),
+                    )
                     .into_any_element(),
             );
         }
