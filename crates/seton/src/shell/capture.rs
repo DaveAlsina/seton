@@ -103,7 +103,7 @@ impl CaptureView {
             }
             state
         });
-        let body = live_editor(&body_input, px(17.0), relative(1.55), window, cx);
+        let body = live_editor(&body_input, px(17.0), relative(1.55), |t| t.raised, px(32.0), window, cx);
         let context_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tag or link…"));
 
         let mut subscriptions = Vec::new();
@@ -1600,7 +1600,7 @@ impl Render for CaptureView {
                     .absolute()
                     .top(px(16.0))
                     .bottom(px(8.0))
-                    .left(px(20.0))
+                    .left_0()
                     .right(px(18.0))
                     .font_family(t.prose_font.clone())
                     .child(self.body.clone()),

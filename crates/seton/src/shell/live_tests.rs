@@ -232,5 +232,27 @@ fn links_open_while_the_caret_is_in_them(cx: &mut TestAppContext) {
     app.write("X");
     assert_eq!(app.text(), "ve [lX|a web](http://x.y) y `code`");
     app.keys("secondary-a secondary-c");
-    assert_eq!(app.seen(), "ve [lXa web](http://x.y) y `code`");
+    assert_eq!(app.seen(), "ve lXa web y code");
+}
+
+#[gpui::test]
+fn code_and_headings_are_edited_as_they_look(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.write("```rust");
+    app.keys("enter");
+    app.write("- **a**");
+    app.keys("enter");
+    app.write("b");
+    app.keys("enter");
+    app.write("```");
+    // Nothing in code is a list or bold.
+    assert_eq!(app.text(), "```rust\n- **a**\nb\n```|");
+    assert_eq!(app.seen(), "```rust\n- **a**\nb\n```");
+    app.note("# Un **gran** día|");
+    app.keys("home");
+    app.write("A ");
+    assert_eq!(app.text(), "# A |Un **gran** día");
+    app.keys("end enter");
+    app.write("x");
+    assert_eq!(app.text(), "# A Un **gran** día\nx|");
 }
