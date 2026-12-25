@@ -738,10 +738,11 @@ impl LiveDoc {
         (new, caret)
     }
 
-    /// After the editor itself inserted `text`, ending at `caret` in `new`:
+    /// After the editor itself inserted text, ending at `caret` in `doc`:
     /// the edit that puts right symbols the new text broke, as a letter typed
     /// right after `**end.**` does.
-    pub fn after_typing(&self, new: &str, caret: usize) -> Option<MarkupEdit> {
+    pub fn after_typing(&self, doc: &Self, caret: usize) -> Option<MarkupEdit> {
+        let new = doc.body();
         let len = new.len().checked_sub(self.body.len()).filter(|n| *n > 0)?;
         let start = caret.checked_sub(len)?;
         let text = new.get(start..caret)?;
@@ -758,8 +759,7 @@ impl LiveDoc {
             let look = doc.look(line.content..line.line.range.end);
             look.len()
         };
-        let doc = Self::parse(new, Some(caret));
-        if shown(&doc, caret) <= shown(self, start) + text.chars().count() {
+        if shown(doc, caret) <= shown(self, start) + text.chars().count() {
             return None;
         }
         let (fixed, at) = self.repair(start..start, text, new.to_string(), caret);
@@ -1728,7 +1728,8 @@ mod tests {
         let after = |old: &str, marked: &str| {
             let caret = marked.find('|').unwrap();
             let new = marked.replacen('|', "", 1);
-            let edit = LiveDoc::parse(old, None).after_typing(&new, caret);
+            let edit =
+                LiveDoc::parse(old, None).after_typing(&LiveDoc::parse(&new, Some(caret)), caret);
             edit.map(|e| {
                 let mut out = e.applied(&new);
                 out.insert(e.selection.start, '|');

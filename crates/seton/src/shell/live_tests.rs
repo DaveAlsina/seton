@@ -292,3 +292,23 @@ fn saved_notes_open_finished_and_enter_starts_writing(cx: &mut TestAppContext) {
     app.write("x");
     assert!(app.text().contains('x'));
 }
+
+#[gpui::test]
+fn long_notes_look_like_short_ones(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let part = "Año **negro *y* más**, `code` $x^2$\n- [ ] uno\n> dos ~~tres~~\n\n";
+    let seen = {
+        app.note(&format!("{part}|"));
+        app.seen()
+    };
+    app.note(&format!("{}|", part.repeat(200)));
+    assert_eq!(app.seen(), seen.repeat(200));
+    // Typing, deleting and formatting keep it so.
+    app.note(&format!("{}|{}", part.repeat(100), part.repeat(100)));
+    app.write("ab");
+    app.keys("backspace");
+    assert_eq!(
+        app.seen(),
+        format!("{}a{}", seen.repeat(100), seen.repeat(100))
+    );
+}
