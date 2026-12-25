@@ -11,6 +11,9 @@ mod calendar;
 pub mod capture;
 mod editor;
 mod formatting;
+pub(crate) mod live;
+#[cfg(test)]
+mod live_tests;
 mod graph;
 mod map;
 mod preview;
@@ -85,6 +88,7 @@ pub(super) struct PaletteItem {
 pub struct SetonShell {
     workspace: Entity<Workspace>,
     editor_input: Entity<TextareaState>,
+    editor: Entity<live::LiveEditor>,
     context_input: Entity<InputState>,
     search_input: Entity<InputState>,
     rename_input: Entity<InputState>,
@@ -159,6 +163,8 @@ impl SetonShell {
                 .soft_wrap(true)
                 .placeholder("Start writing…")
         });
+        let prose_size = SetonTheme::get(cx).prose_size;
+        let editor = live::live_editor(&editor_input, prose_size, gpui::relative(1.7), window, cx);
         let context_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Add a tag or paste a link"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes"));
@@ -383,6 +389,7 @@ impl SetonShell {
         let shell = Self {
             workspace,
             editor_input,
+            editor,
             context_input,
             search_input,
             rename_input,
@@ -1000,12 +1007,23 @@ impl SetonShell {
         self.pasted_images.retain(|k, _| live.contains(k));
     }
 
+    /// Settles half-typed formatting and hands the text to the draft now: the
+    /// editor's own change event would arrive after the save.
+    fn finish_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.finish(window, cx));
+        let body = self.editor_input.read(cx).value().to_string();
+        if self.draft(cx).read(cx).body() != body {
+            self.draft(cx).update(cx, |d, cx| d.set_body(body, cx));
+        }
+    }
+
     // ── action handlers ─────────────────────────────────────────────────
 
     fn on_save(&mut self, _: &SaveNote, window: &mut Window, cx: &mut Context<Self>) {
         if !self.context_input.read(cx).value().trim().is_empty() {
             self.commit_composer(false, window, cx);
         }
+        self.finish_editing(window, cx);
         self.draft(cx).update(cx, |d, cx| d.save(cx));
     }
 
@@ -1018,6 +1036,7 @@ impl SetonShell {
         if !self.context_input.read(cx).value().trim().is_empty() {
             self.commit_composer(false, window, cx);
         }
+        self.finish_editing(window, cx);
         let already_clean = self.draft(cx).update(cx, |d, cx| d.save_in_place(cx));
         if already_clean {
             self.flash_saved(cx);

@@ -57,6 +57,8 @@ actions!(
         ToggleQuote,
         ToggleBulletList,
         ToggleNumberedList,
+        SelectBack,
+        SelectForward,
     ]
 );
 
@@ -318,6 +320,8 @@ pub fn bind_default_keys(cx: &mut App) {
                 bind("secondary-shift-b", ToggleQuote, body, cx),
                 bind("secondary-shift-l", ToggleBulletList, body, cx),
                 bind("secondary-shift-o", ToggleNumberedList, body, cx),
+                bind("shift-left", SelectBack, body, cx),
+                bind("shift-right", SelectForward, body, cx),
             ]
         })
         .collect();

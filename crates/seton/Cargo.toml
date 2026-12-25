@@ -13,3 +13,7 @@ gpui_platform.workspace = true
 log.workspace = true
 seton-core = { path = "../seton-core" }
 tokio.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
