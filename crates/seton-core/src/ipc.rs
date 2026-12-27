@@ -49,6 +49,7 @@ pub enum IpcCommand {
         #[serde(default)]
         prefill: CapturePrefill,
     },
+    CloseCapture,
 }
 
 fn default_true() -> bool {
@@ -74,6 +75,37 @@ impl IpcRequest {
         Self {
             v: IPC_PROTOCOL_VERSION,
             cmd: IpcCommand::Capture { toggle, prefill },
+        }
+    }
+
+    pub fn close_capture() -> Self {
+        Self {
+            v: IPC_PROTOCOL_VERSION,
+            cmd: IpcCommand::CloseCapture,
+        }
+    }
+}
+
+/// An incoming IPC request delivered to the UI thread, paired with an optional
+/// completion acknowledgment channel (used by `CloseCapture` so the IPC thread
+/// only replies `ok` once the UI thread has actually processed the close).
+pub struct IncomingIpcRequest {
+    pub request: IpcRequest,
+    ack: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl IncomingIpcRequest {
+    pub fn new(request: IpcRequest, ack: Option<std::sync::mpsc::Sender<()>>) -> Self {
+        Self { request, ack }
+    }
+
+    pub fn into_parts(self) -> (IpcRequest, Option<std::sync::mpsc::Sender<()>>) {
+        (self.request, self.ack)
+    }
+
+    pub fn acknowledge(self) {
+        if let Some(ack) = self.ack {
+            let _ = ack.send(());
         }
     }
 }
@@ -117,11 +149,11 @@ pub enum Acquired {
 
 pub struct PrimaryInstance {
     guard: PrimaryGuard,
-    requests: mpsc::UnboundedReceiver<IpcRequest>,
+    requests: mpsc::UnboundedReceiver<IncomingIpcRequest>,
 }
 
 impl PrimaryInstance {
-    pub fn into_parts(self) -> (PrimaryGuard, mpsc::UnboundedReceiver<IpcRequest>) {
+    pub fn into_parts(self) -> (PrimaryGuard, mpsc::UnboundedReceiver<IncomingIpcRequest>) {
         (self.guard, self.requests)
     }
 }
@@ -143,7 +175,8 @@ mod platform {
     use tokio::sync::mpsc;
 
     use super::{
-        Acquired, IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, PrimaryInstance, SendOutcome,
+        Acquired, IPC_PROTOCOL_VERSION, IncomingIpcRequest, IpcCommand, IpcRequest, IpcResponse,
+        PrimaryInstance, SendOutcome,
     };
     use crate::error::{CoreError, CoreResult};
     use crate::paths::AppPaths;
@@ -151,6 +184,7 @@ mod platform {
     const LOCK_FILE_NAME: &str = "seton.instance";
     const MAX_REQUEST_BYTES: u64 = 64 * 1024;
     const IO_TIMEOUT: Duration = Duration::from_millis(500);
+    const CLOSE_ACK_TIMEOUT: Duration = Duration::from_millis(400);
     const CONNECT_RETRIES: usize = 40;
     const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
     /// Conservative cap below the 104-byte (macOS) / 108-byte (Linux) `sun_path` limit.
@@ -260,6 +294,54 @@ mod platform {
                 }
             };
             Err(CoreError::Runtime(detail))
+        }
+
+        /// Attempts to close the running primary's quick-capture window via IPC.
+        /// If the primary's UI thread is hung and does not acknowledge within the
+        /// timeout, terminates the primary process (only while it still holds the
+        /// vault lock) so any exclusive keyboard grab is released immediately.
+        pub fn close_or_kill(&self) -> CoreResult<()> {
+            let req = IpcRequest::close_capture();
+            if let Some(rendezvous) = read_rendezvous(&self.lock_path) {
+                match send_once(&rendezvous.socket, &req) {
+                    Ok(()) => return Ok(()),
+                    Err(_) if lock_is_available(&self.lock_path) => return Ok(()),
+                    Err(_) => {
+                        if !lock_is_available(&self.lock_path) {
+                            terminate_pid(rendezvous.pid, &self.lock_path);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn terminate_pid(pid: u32, lock_path: &Path) {
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let pid_str = pid.to_string();
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .status();
+        for _ in 0..15 {
+            if lock_is_available(lock_path) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if !lock_is_available(lock_path) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pid_str])
+                .status();
+            for _ in 0..10 {
+                if lock_is_available(lock_path) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 
@@ -400,7 +482,7 @@ mod platform {
 
     fn accept_loop(
         listener: UnixListener,
-        tx: mpsc::UnboundedSender<IpcRequest>,
+        tx: mpsc::UnboundedSender<IncomingIpcRequest>,
         stop: Arc<AtomicBool>,
     ) {
         for incoming in listener.incoming() {
@@ -417,7 +499,7 @@ mod platform {
         }
     }
 
-    fn handle_connection(mut stream: UnixStream, tx: &mpsc::UnboundedSender<IpcRequest>) {
+    fn handle_connection(mut stream: UnixStream, tx: &mpsc::UnboundedSender<IncomingIpcRequest>) {
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
@@ -428,7 +510,19 @@ mod platform {
                         "IPC protocol version mismatch (got {}, expected {}); restart Seton",
                         req.v, IPC_PROTOCOL_VERSION
                     ))
-                } else if tx.send(req).is_ok() {
+                } else if matches!(req.cmd, IpcCommand::CloseCapture) {
+                    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+                    if tx.send(IncomingIpcRequest::new(req, Some(ack_tx))).is_ok() {
+                        match ack_rx.recv_timeout(CLOSE_ACK_TIMEOUT) {
+                            Ok(()) => IpcResponse::ok(),
+                            Err(_) => IpcResponse::err(
+                                "Seton UI thread did not respond to close request in time",
+                            ),
+                        }
+                    } else {
+                        IpcResponse::err("Seton is shutting down")
+                    }
+                } else if tx.send(IncomingIpcRequest::new(req, None)).is_ok() {
                     IpcResponse::ok()
                 } else {
                     IpcResponse::err("Seton is shutting down")
@@ -606,6 +700,10 @@ mod platform {
         pub fn send(&self, _request: &IpcRequest) -> CoreResult<SendOutcome> {
             Ok(SendOutcome::Delivered)
         }
+
+        pub fn close_or_kill(&self) -> CoreResult<()> {
+            Ok(())
+        }
     }
 
     pub fn acquire(paths: &AppPaths) -> CoreResult<Acquired> {
@@ -702,8 +800,8 @@ mod tests {
         assert_eq!(client.send(&req).unwrap(), SendOutcome::Delivered);
 
         let received = rx.try_recv().expect("primary should receive IPC request");
-        assert_eq!(received.cmd, req.cmd);
-        assert_eq!(received.v, IPC_PROTOCOL_VERSION);
+        assert_eq!(received.request.cmd, req.cmd);
+        assert_eq!(received.request.v, IPC_PROTOCOL_VERSION);
 
         drop(guard);
         // Once primary exits and releases lock, client sees PrimaryGone.
@@ -769,7 +867,27 @@ mod tests {
             SendOutcome::Delivered
         );
         let received = rx2.try_recv().expect("listener should still be healthy");
-        assert_eq!(received.cmd, IpcCommand::ShowMain);
+        assert_eq!(received.request.cmd, IpcCommand::ShowMain);
+
+        // 5) CloseCapture waits for UI acknowledgment and errors if unacknowledged.
+        let client_for_ack = acquire(&paths).unwrap();
+        let Acquired::Client(client_ack) = client_for_ack else {
+            panic!("expected client");
+        };
+        let ack_thread = thread::spawn(move || client_ack.send(&IpcRequest::close_capture()));
+        let close_msg = rx2
+            .blocking_recv()
+            .expect("primary should receive CloseCapture");
+        assert_eq!(close_msg.request.cmd, IpcCommand::CloseCapture);
+        close_msg.acknowledge();
+        assert_eq!(ack_thread.join().unwrap().unwrap(), SendOutcome::Delivered);
+
+        // Unacknowledged CloseCapture times out and returns an error.
+        let Acquired::Client(client_timeout) = acquire(&paths).unwrap() else {
+            panic!("expected client");
+        };
+        let timeout_res = client_timeout.send(&IpcRequest::close_capture());
+        assert!(timeout_res.is_err());
 
         drop(guard2);
     }

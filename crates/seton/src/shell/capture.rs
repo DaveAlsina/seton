@@ -161,9 +161,25 @@ impl CaptureView {
                             .update(cx, |i, cx| i.set_value("", window, cx));
                     }
                 }
-                CaptureEvent::SaveFailed | CaptureEvent::DismissRequested { .. } => {}
+                CaptureEvent::DismissRequested { .. } => {
+                    // Each CaptureView closes its own window directly so closing
+                    // never depends solely on AppState's global handle.
+                    window.remove_window();
+                }
+                CaptureEvent::SaveFailed
+                | CaptureEvent::ImagePickStarted
+                | CaptureEvent::ImagePickFinished => {}
             },
         ));
+
+        // If focus ever drops to nothing inside an active capture window (e.g.,
+        // after clicking a non-focusable margin element), restore it to the body
+        // so `QuickCapture` keybindings (especially `Esc`) always remain active.
+        subscriptions.push(cx.on_focus_lost(window, |view, window, cx| {
+            if window.is_window_active() && !view.capture.read(cx).is_picking_image() {
+                view.focus_body(window, cx);
+            }
+        }));
 
         // Wofi-style dismiss on blur: armed after the window first activates,
         // suppressed during the initial compositor-placement grace period and

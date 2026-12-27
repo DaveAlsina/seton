@@ -1,6 +1,7 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -168,15 +169,55 @@ fn browser_label(class_lower: &str) -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
-fn query_hyprland_active_window() -> Option<HyprActiveWindow> {
-    let output = Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
+const SUBPROCESS_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[cfg(target_os = "linux")]
+fn run_command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
-        return None;
+
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().ok()?;
+                return status.success().then_some(bytes);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
     }
-    serde_json::from_slice(&output.stdout).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn query_hyprland_active_window() -> Option<HyprActiveWindow> {
+    let stdout = run_command_with_timeout("hyprctl", &["activewindow", "-j"], SUBPROCESS_TIMEOUT)?;
+    serde_json::from_slice(&stdout).ok()
 }
 
 fn is_browser(class_lower: &str) -> bool {
@@ -288,20 +329,18 @@ fn strip_suffix_case_insensitive<'a>(s: &'a str, suffix: &str) -> Option<&'a str
 
 #[cfg(target_os = "linux")]
 fn detect_mpris_media(clean_window_title: &str, force_media: bool) -> Option<ActiveContext> {
-    let output = Command::new("playerctl")
-        .args([
+    let raw_stdout = run_command_with_timeout(
+        "playerctl",
+        &[
             "-a",
             "metadata",
             "--format",
             "{{status}}\t{{playerName}}\t{{xesam:url}}\t{{xesam:title}}\t{{position}}",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+        ],
+        SUBPROCESS_TIMEOUT,
+    )?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&raw_stdout);
     let win_lower = clean_window_title.to_lowercase();
     let win_no_yt = win_lower
         .strip_suffix(" - youtube")

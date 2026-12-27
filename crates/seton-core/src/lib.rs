@@ -22,8 +22,9 @@ pub use domain::note::{
 };
 pub use error::{CoreError, CoreResult};
 pub use ipc::{
-    Acquired, CapturePrefill, IPC_PROTOCOL_VERSION, InstanceClient, IpcCommand, IpcRequest,
-    IpcResponse, PrimaryGuard, PrimaryInstance, SendOutcome, acquire as acquire_instance,
+    Acquired, CapturePrefill, IPC_PROTOCOL_VERSION, IncomingIpcRequest, InstanceClient, IpcCommand,
+    IpcRequest, IpcResponse, PrimaryGuard, PrimaryInstance, SendOutcome,
+    acquire as acquire_instance,
 };
 pub use logic::calendar::{
     DayStep, Density, GridDay, MonthGrid, YearMonth, build_month_grid, density, format_day,

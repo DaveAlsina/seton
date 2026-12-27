@@ -1,5 +1,5 @@
 use gpui::{App, Entity, Global};
-use seton_core::{Core, CoreEvent, IpcRequest};
+use seton_core::{Core, CoreEvent, IncomingIpcRequest};
 use tokio::sync::mpsc;
 
 use crate::app::AppState;
@@ -37,12 +37,16 @@ pub fn spawn_core_event_pump(
 }
 
 /// Drains incoming single-instance IPC commands onto GPUI's foreground thread.
-pub fn spawn_ipc_pump(mut rx: mpsc::UnboundedReceiver<IpcRequest>, cx: &mut App) {
+pub fn spawn_ipc_pump(mut rx: mpsc::UnboundedReceiver<IncomingIpcRequest>, cx: &mut App) {
     cx.spawn(async move |cx| {
-        while let Some(request) = rx.recv().await {
+        while let Some(incoming) = rx.recv().await {
+            let (request, ack) = incoming.into_parts();
             cx.update(|cx| {
                 AppState::handle_ipc_request(request, cx);
             });
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
         }
     })
     .detach();

@@ -6,7 +6,7 @@ mod shell;
 mod state;
 mod theme;
 
-use gpui::AppContext;
+use gpui::{AppContext, QuitMode};
 use seton_core::{
     Acquired, AppPaths, Core, CoreOptions, IpcRequest, SendOutcome, acquire_instance,
     detect_active_context,
@@ -47,6 +47,26 @@ fn main() {
         std::process::exit(1);
     });
 
+    if matches!(command, Command::CloseCapture) {
+        match acquire_instance(&paths) {
+            Ok(Acquired::Client(client)) => {
+                if let Err(err) = client.close_or_kill() {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+            Ok(Acquired::Primary(primary)) => {
+                // No running instance to close; exit cleanly without starting GUI.
+                drop(primary);
+            }
+            Err(err) => {
+                eprintln!("failed to access Seton instance lock: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let initial_request = match &command {
         Command::Main => IpcRequest::show_main(),
         Command::Capture { toggle, prefill } => {
@@ -56,7 +76,9 @@ fn main() {
             }
             IpcRequest::capture(*toggle, prefill)
         }
-        Command::Help | Command::Version | Command::NativeHost => unreachable!(),
+        Command::CloseCapture | Command::Help | Command::Version | Command::NativeHost => {
+            unreachable!()
+        }
     };
 
     // Acquire primary ownership or forward to the running primary. If the
@@ -98,7 +120,7 @@ fn main() {
         });
     let shutdown_core = core.clone();
 
-    let app = gpui_platform::application();
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
     app.on_reopen(|cx| {
         AppState::show_main(cx);
     });

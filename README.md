@@ -121,6 +121,7 @@ chmod 644 "$HOME/.local/share/applications/seton.desktop"
 ```bash
 seton                  # Open or focus the main window
 seton capture          # Toggle the floating quick-capture overlay
+seton capture --close  # Force-close the capture overlay (even if UI is unresponsive)
 seton --help           # Show all CLI flags
 ```
 

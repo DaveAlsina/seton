@@ -82,6 +82,8 @@ pub struct Draft {
     open_task: Option<Task<()>>,
     delete_task: Option<Task<()>>,
     pick_image_task: Option<Task<()>>,
+    cached_clipboard_url: Option<String>,
+    clipboard_task: Option<Task<()>>,
 }
 
 impl Default for Draft {
@@ -116,6 +118,8 @@ impl Draft {
             open_task: None,
             delete_task: None,
             pick_image_task: None,
+            cached_clipboard_url: None,
+            clipboard_task: None,
         }
     }
 
@@ -477,19 +481,48 @@ impl Draft {
         }
     }
 
-    /// Reads the OS clipboard and returns a normalized URL if the clipboard
-    /// holds a web URL that is not already attached to this draft.
-    pub fn clipboard_url(&self, cx: &gpui::App) -> Option<String> {
-        let item = cx.read_from_clipboard()?;
-        let text = item.text()?;
-        let normalized = normalize_url(&text)?;
+    /// Returns the cached clipboard URL if it holds a web URL that is not
+    /// already attached to this draft. Never performs blocking clipboard I/O
+    /// during rendering; call `refresh_clipboard_url` on open/focus instead.
+    pub fn clipboard_url(&self, _cx: &gpui::App) -> Option<String> {
+        let normalized = self.cached_clipboard_url.as_ref()?;
         let already = self
             .model
             .contexts
             .iter()
             .filter_map(DraftCaptureContext::url)
-            .any(|u| u.trim().eq_ignore_ascii_case(&normalized));
-        (!already).then_some(normalized)
+            .any(|u| u.trim().eq_ignore_ascii_case(normalized));
+        (!already).then(|| normalized.clone())
+    }
+
+    /// Probes the OS clipboard off the UI thread (with a short timeout on Linux
+    /// so an unresponsive Wayland clipboard owner can never freeze rendering)
+    /// and caches any normalized URL for the margin offer.
+    pub fn refresh_clipboard_url(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        {
+            let bg = cx.background_executor().clone();
+            self.clipboard_task = Some(cx.spawn(async move |this, cx| {
+                let url = bg.spawn(async move { read_clipboard_url_linux() }).await;
+                let _ = this.update(cx, |draft, cx| {
+                    if draft.cached_clipboard_url != url {
+                        draft.cached_clipboard_url = url;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let url = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .and_then(|text| normalize_url(&text));
+            if self.cached_clipboard_url != url {
+                self.cached_clipboard_url = url;
+                cx.notify();
+            }
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -845,15 +878,19 @@ impl Draft {
     /// Reads text from the OS clipboard and, if it is a web URL, attaches it
     /// directly as a URL chip. Returns `true` when consumed as a URL.
     pub fn paste_clipboard_url(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(item) = cx.read_from_clipboard() else {
+        #[cfg(target_os = "linux")]
+        let normalized = read_clipboard_url_linux().or_else(|| self.cached_clipboard_url.clone());
+
+        #[cfg(not(target_os = "linux"))]
+        let normalized = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .and_then(|text| normalize_url(&text));
+
+        let Some(url) = normalized else {
             return false;
         };
-        let Some(text) = item.text() else {
-            return false;
-        };
-        let Some(url) = normalize_url(&text) else {
-            return false;
-        };
+        self.cached_clipboard_url = Some(url.clone());
         self.add_url_context(url, cx);
         true
     }
@@ -1092,6 +1129,63 @@ impl Draft {
             cx.notify();
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_clipboard_url_linux() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            // URLs are short; cap read so huge clipboard blobs never slow us down.
+            let mut buf = Vec::new();
+            let _ = stdout.by_ref().take(8 * 1024).read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let bytes = reader.join().ok()?;
+                    if !status.success() {
+                        return None;
+                    }
+                    return String::from_utf8(bytes).ok();
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader.join();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+            }
+        }
+    }
+
+    let timeout = Duration::from_millis(300);
+    let raw = run_bounded("wl-paste", &["--no-newline", "--type", "text/plain"], timeout)
+        .or_else(|| run_bounded("wl-paste", &["--no-newline"], timeout))
+        .or_else(|| run_bounded("xclip", &["-o", "-selection", "clipboard"], timeout))?;
+    normalize_url(&raw)
 }
 
 fn image_format_meta(format: ImageFormat) -> (&'static str, &'static str) {

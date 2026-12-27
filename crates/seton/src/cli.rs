@@ -10,6 +10,7 @@ pub enum Command {
         toggle: bool,
         prefill: CapturePrefill,
     },
+    CloseCapture,
     /// Spawned by browsers for the Seton extension, never by hand.
     NativeHost,
     Help,
@@ -48,6 +49,7 @@ Commands:
 Capture options:
   --toggle        Toggle the overlay (close if focused, otherwise open) [default when no prefill]
   --open          Always open/focus the overlay without toggling it closed
+  --close         Force-close the capture overlay (and terminate Seton if its UI is hung)
   --tag <TAG>     Pre-attach a text tag (repeatable)
   --url <URL>     Pre-attach a URL context (repeatable)
   --text <TEXT>   Pre-fill the note body
@@ -102,6 +104,7 @@ where
 
         match s {
             "-h" | "--help" => return Ok(Command::Help),
+            "--close" => return Ok(Command::CloseCapture),
             "--toggle" => explicit_toggle = Some(true),
             "--open" | "--no-toggle" => explicit_toggle = Some(false),
             "--sticky" => prefill.sticky = Some(true),
@@ -191,6 +194,11 @@ mod tests {
                 toggle: false,
                 prefill: CapturePrefill::default(),
             }
+        );
+
+        assert_eq!(
+            parse(&["seton", "capture", "--close"]).unwrap(),
+            Command::CloseCapture
         );
 
         assert_eq!(

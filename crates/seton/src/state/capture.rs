@@ -1,9 +1,13 @@
-use gpui::{AppContext, Context, Entity, EventEmitter, Subscription};
+use std::time::Duration;
+
+use gpui::{AppContext, Context, Entity, EventEmitter, Subscription, Task};
 use seton_core::logic::contexts::DraftCaptureContext;
 use seton_core::{ActiveContext, ActiveContextKind, CapturePrefill, CaptureState, NoteDetail, PendingLink};
 
 use crate::bridge::CoreHandle;
 use crate::state::draft::{Draft, DraftEvent};
+
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CaptureStatus {
@@ -27,6 +31,8 @@ pub enum CaptureEvent {
         /// `true` when triggered by window blur rather than explicit Esc/save.
         from_blur: bool,
     },
+    ImagePickStarted,
+    ImagePickFinished,
 }
 
 /// Independent quick-capture controller owned by `Workspace`.
@@ -47,6 +53,7 @@ pub struct QuickCapture {
     /// Draft body when the overlay opened, to tell whether the user wrote
     /// anything about the current highlight.
     opened_body: String,
+    autosave_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -130,14 +137,21 @@ impl QuickCapture {
                 cx.notify();
             }
             DraftEvent::ImagePickFinished => {
-                capture.picking_image = false;
-                cx.notify();
+                if capture.picking_image {
+                    capture.picking_image = false;
+                    cx.emit(CaptureEvent::ImagePickFinished);
+                    cx.notify();
+                }
             }
             DraftEvent::ContextRemoved { .. }
             | DraftEvent::SynthesisSaved(_)
             | DraftEvent::Cleared
             | DraftEvent::Deleted(_)
             | DraftEvent::Opened(_) => {}
+        });
+
+        let obs = cx.observe(&draft, |capture, _draft, cx| {
+            capture.schedule_autosave(cx);
         });
 
         Self {
@@ -148,8 +162,19 @@ impl QuickCapture {
             picking_image: false,
             active_context: None,
             opened_body: String::new(),
-            _subscriptions: vec![sub],
+            autosave_task: None,
+            _subscriptions: vec![sub, obs],
         }
+    }
+
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(AUTOSAVE_DEBOUNCE);
+        self.autosave_task = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |capture, cx| {
+                capture.persist_state(cx);
+            });
+        }));
     }
 
     pub fn draft(&self) -> &Entity<Draft> {
@@ -245,6 +270,9 @@ impl QuickCapture {
     pub fn set_picking_image(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.picking_image != active {
             self.picking_image = active;
+            if active {
+                cx.emit(CaptureEvent::ImagePickStarted);
+            }
             cx.notify();
         }
     }
@@ -313,6 +341,9 @@ impl QuickCapture {
             });
         }
 
+        self.draft.update(cx, |draft, cx| {
+            draft.refresh_clipboard_url(cx);
+        });
         cx.emit(CaptureEvent::Opened);
         cx.notify();
     }
@@ -347,8 +378,10 @@ impl QuickCapture {
     }
 
     /// Dismisses the overlay while persisting sticky tags and any unsaved body.
-    /// Ignored while a save is in flight so closing the last native window on
-    /// Linux cannot terminate GPUI's event loop mid-write.
+    /// Always closes the overlay immediately — even while a save is in flight —
+    /// so `Esc` can never leave an exclusive layer-shell window stuck on screen.
+    /// `AppState::maybe_quit` keeps the process alive until any in-flight save
+    /// completes.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
         self.dismiss_inner(false, cx);
     }
@@ -358,9 +391,6 @@ impl QuickCapture {
     }
 
     fn dismiss_inner(&mut self, from_blur: bool, cx: &mut Context<Self>) {
-        if self.is_saving(cx) {
-            return;
-        }
         self.settle_session(cx);
         self.status = CaptureStatus::Idle;
         self.persist_state(cx);

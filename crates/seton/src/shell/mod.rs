@@ -1285,6 +1285,7 @@ impl SetonShell {
         if self.tag_palette_open {
             self.close_tag_palette(window, cx);
         } else {
+            self.draft(cx).update(cx, |d, cx| d.refresh_clipboard_url(cx));
             self.open_tag_palette(window, cx);
         }
     }
