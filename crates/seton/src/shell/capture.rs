@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -46,10 +45,6 @@ use crate::theme::SetonTheme;
 /// Default window dimensions for the floating quick-capture overlay.
 pub const CAPTURE_SIZE: Size<Pixels> = size(px(720.0), px(244.0));
 
-/// Grace window after opening so compositor floating/repositioning cannot
-/// accidentally trigger blur-dismiss.
-const BLUR_DISMISS_GRACE: Duration = Duration::from_millis(300);
-
 /// Most suggestion rows shown at once; the popover must fit above the
 /// composer inside the 244px card.
 const POPOVER_LIMIT: usize = 4;
@@ -68,8 +63,6 @@ pub struct CaptureView {
     context_input: Entity<InputState>,
     focus_handle: FocusHandle,
     needs_initial_focus: bool,
-    armed_blur_dismiss: bool,
-    opened_at: Instant,
     /// Decoded clipboard images, keyed by their byte buffer's address.
     pasted_images: HashMap<usize, Arc<Image>>,
     /// The tag composer is hidden until summoned (`Ctrl+T` or the margin's `+`).
@@ -161,7 +154,7 @@ impl CaptureView {
                             .update(cx, |i, cx| i.set_value("", window, cx));
                     }
                 }
-                CaptureEvent::DismissRequested { .. } => {
+                CaptureEvent::DismissRequested => {
                     // Each CaptureView closes its own window directly so closing
                     // never depends solely on AppState's global handle.
                     window.remove_window();
@@ -181,17 +174,22 @@ impl CaptureView {
             }
         }));
 
-        // Wofi-style dismiss on blur: armed after the window first activates,
-        // suppressed during the initial compositor-placement grace period and
-        // while an OS file picker is open or a save is in flight.
+        // When capture regains focus after the user interacted with another
+        // window, keep it open, ensure an input is focused, and refresh the
+        // clipboard URL offer in case they copied a link while away.
         subscriptions.push(cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
-                view.armed_blur_dismiss = true;
-            } else if view.armed_blur_dismiss && view.opened_at.elapsed() >= BLUR_DISMISS_GRACE {
-                let cap = view.capture.read(cx);
-                if !cap.is_picking_image() && !cap.is_saving(cx) {
-                    view.capture.update(cx, |c, cx| c.dismiss_from_blur(cx));
+                let body_focused = view.body_input.read(cx).focus_handle(cx).is_focused(window);
+                let context_focused = view
+                    .context_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+                if !body_focused && !context_focused {
+                    view.focus_body(window, cx);
                 }
+                let draft = view.capture.read(cx).draft().clone();
+                draft.update(cx, |d, cx| d.refresh_clipboard_url(cx));
             }
         }));
 
@@ -202,8 +200,6 @@ impl CaptureView {
             context_input,
             focus_handle: cx.focus_handle(),
             needs_initial_focus: true,
-            armed_blur_dismiss: false,
-            opened_at: Instant::now(),
             pasted_images: HashMap::new(),
             composer_open: false,
             margin_scroll: ScrollHandle::new(),

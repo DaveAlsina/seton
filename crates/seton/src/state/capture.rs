@@ -27,10 +27,7 @@ pub enum CaptureEvent {
         reset_editor: bool,
     },
     SaveFailed,
-    DismissRequested {
-        /// `true` when triggered by window blur rather than explicit Esc/save.
-        from_blur: bool,
-    },
+    DismissRequested,
     ImagePickStarted,
     ImagePickFinished,
 }
@@ -113,7 +110,7 @@ impl QuickCapture {
                         note: saved,
                         reset_editor: true,
                     });
-                    cx.emit(CaptureEvent::DismissRequested { from_blur: false });
+                    cx.emit(CaptureEvent::DismissRequested);
                 } else {
                     // User typed newer edits while the save was in flight:
                     // sync the saved note to Workspace, keep the overlay open
@@ -379,22 +376,14 @@ impl QuickCapture {
 
     /// Dismisses the overlay while persisting sticky tags and any unsaved body.
     /// Always closes the overlay immediately — even while a save is in flight —
-    /// so `Esc` can never leave an exclusive layer-shell window stuck on screen.
+    /// so `Esc` can never leave the overlay stuck on screen.
     /// `AppState::maybe_quit` keeps the process alive until any in-flight save
     /// completes.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_inner(false, cx);
-    }
-
-    pub fn dismiss_from_blur(&mut self, cx: &mut Context<Self>) {
-        self.dismiss_inner(true, cx);
-    }
-
-    fn dismiss_inner(&mut self, from_blur: bool, cx: &mut Context<Self>) {
         self.settle_session(cx);
         self.status = CaptureStatus::Idle;
         self.persist_state(cx);
-        cx.emit(CaptureEvent::DismissRequested { from_blur });
+        cx.emit(CaptureEvent::DismissRequested);
         cx.notify();
     }
 

@@ -4,8 +4,6 @@
 //! IPC commands onto the GPUI foreground thread, and coordinates clean process
 //! shutdown when the last window closes.
 
-use std::time::{Duration, Instant};
-
 #[cfg(target_os = "linux")]
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::{
@@ -24,8 +22,6 @@ use crate::theme::SetonTheme;
 
 const MAIN_APP_ID: &str = "com.seton.thoughtinbox";
 const CAPTURE_APP_ID: &str = "seton-capture";
-/// Suppresses a toggle-reopen immediately after a WM hotkey causes blur-dismiss.
-const BLUR_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 enum MainSlot {
     Closed,
@@ -43,7 +39,6 @@ pub struct AppState {
     pub workspace: Entity<Workspace>,
     main_window: MainSlot,
     capture_window: CaptureSlot,
-    last_blur_dismiss: Option<Instant>,
     _capture_sub: Subscription,
 }
 
@@ -53,15 +48,12 @@ impl AppState {
     pub fn init(workspace: Entity<Workspace>, cx: &mut App) {
         let capture = workspace.read(cx).capture.clone();
         let capture_sub = cx.subscribe(&capture, |_capture, event, cx| match event {
-            CaptureEvent::DismissRequested { from_blur } => {
-                if *from_blur {
-                    cx.global_mut::<Self>().last_blur_dismiss = Some(Instant::now());
-                }
+            CaptureEvent::DismissRequested => {
                 Self::close_capture(cx);
             }
             CaptureEvent::ImagePickStarted => {
-                // Close the exclusive layer-shell capture overlay while the OS
-                // file picker is open so the picker can receive keyboard input.
+                // Close the overlay while the OS file picker is open so the
+                // overlay doesn't cover the picker dialog.
                 Self::close_capture(cx);
             }
             CaptureEvent::ImagePickFinished => {
@@ -80,7 +72,6 @@ impl AppState {
             workspace,
             main_window: MainSlot::Closed,
             capture_window: CaptureSlot::Closed,
-            last_blur_dismiss: None,
             _capture_sub: capture_sub,
         });
     }
@@ -201,21 +192,7 @@ impl AppState {
                 }
                 cx.global_mut::<Self>().capture_window = CaptureSlot::Closed;
             }
-            CaptureSlot::Closed => {
-                if toggle && !prefill.has_explicit_prefill() {
-                    // If a WM hotkey briefly took focus and triggered blur-dismiss just
-                    // milliseconds before this toggle arrived, stay closed instead of
-                    // flickering back open.
-                    let recently_blurred = cx
-                        .global::<Self>()
-                        .last_blur_dismiss
-                        .is_some_and(|at| at.elapsed() < BLUR_TOGGLE_DEBOUNCE);
-                    if recently_blurred {
-                        cx.global_mut::<Self>().last_blur_dismiss = None;
-                        return;
-                    }
-                }
-            }
+            CaptureSlot::Closed => {}
         }
 
         Self::open_capture(prefill, cx);
@@ -237,7 +214,6 @@ impl AppState {
         }
         let workspace = cx.global::<Self>().workspace.clone();
         let capture = workspace.read(cx).capture.clone();
-        cx.global_mut::<Self>().last_blur_dismiss = None;
 
         capture.update(cx, |c, cx| {
             c.begin_session(cx);
@@ -278,7 +254,7 @@ impl AppState {
                     exclusive_zone: None,
                     exclusive_edge: None,
                     margin: Some((px(48.0), px(0.0), px(0.0), px(0.0))),
-                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
                 });
                 let ws_layer = workspace.clone();
                 let first = cx
