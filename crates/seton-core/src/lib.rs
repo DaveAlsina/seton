@@ -5,13 +5,14 @@ pub mod domain;
 pub mod error;
 pub mod ipc;
 pub mod jev;
+pub mod live_source;
 pub mod logic;
 pub mod paths;
 pub mod service;
 pub mod url_titles;
 
 pub use active_context::{ActiveContext, ActiveContextKind, detect_active_context};
-pub use capture_state::CaptureState;
+pub use capture_state::{CaptureState, PendingLink};
 pub use db::repository::{NoteRepository, ProcessedUrlTitleJob, SaveNoteInput};
 pub use domain::capture_context::{CaptureContext, CaptureContextInput, CaptureContextKind};
 pub use domain::note::{

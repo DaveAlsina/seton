@@ -28,6 +28,13 @@ fn main() {
             println!("{}", version_text());
             return;
         }
+        Ok(Command::NativeHost) => {
+            if let Err(err) = seton_core::live_source::run_native_host() {
+                eprintln!("seton native host: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Ok(cmd) => cmd,
         Err(err) => {
             eprintln!("error: {err}\n\n{}", usage_text());
@@ -49,7 +56,7 @@ fn main() {
             }
             IpcRequest::capture(*toggle, prefill)
         }
-        Command::Help | Command::Version => unreachable!(),
+        Command::Help | Command::Version | Command::NativeHost => unreachable!(),
     };
 
     // Acquire primary ownership or forward to the running primary. If the

@@ -36,8 +36,8 @@ use crate::actions::{
 };
 use crate::shell::widgets::{
     ChipAction, ChipLook, PopoverOptions, above, alt_key, chip_body, chip_button, context_chip,
-    ghost_tag_pill, jev_status, kbd, meta, mod_key, semantic_cue, shortcut, suggestion_popover,
-    url_host,
+    ghost_tag_pill, jev_status, kbd, meta, mod_key, quote_block, semantic_cue, shortcut,
+    suggestion_popover, url_host,
 };
 use crate::state::capture::{CaptureEvent, CaptureStatus, QuickCapture};
 use crate::state::workspace::Workspace;
@@ -761,6 +761,7 @@ impl CaptureView {
         url: &str,
         display_label: Option<&str>,
         status: Option<&str>,
+        quote: Option<&str>,
         armed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -778,7 +779,10 @@ impl CaptureView {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .h(px(36.0))
+            .map(|el| match quote {
+                Some(_) => el.py(px(5.0)),
+                None => el.h(px(36.0)),
+            })
             .pl(px(9.0))
             .pr(px(2.0))
             .rounded(t.radius_sm)
@@ -812,7 +816,8 @@ impl CaptureView {
                             } else {
                                 host
                             }),
-                    ),
+                    )
+                    .when_some(quote, |el, quote| el.child(quote_block(t, quote, 3))),
             )
             .child(
                 chip_button(t, ("slip-link-copy", ix), group.clone(), ChipAction::Copy)
@@ -1083,7 +1088,7 @@ impl CaptureView {
                 if !m.ghosts.is_empty() {
                     hints.push(hint(t, ghost_keys(), "keep"));
                 }
-                if m.active_context.is_some() {
+                if m.active_context.as_ref().is_some_and(|a| a.quote.is_none()) {
                     hints.push(hint(
                         t,
                         if cfg!(target_os = "macos") {
@@ -1151,6 +1156,7 @@ impl CaptureView {
 
     /// Dashed card for the detected active window/video/webpage/PDF/Zotero source.
     /// Click or press `Alt+C` to pin it onto the note; hover `×` to dismiss.
+    /// A highlighted passage is linked on save already, so it reads as attached.
     fn render_active_context_offer(
         &self,
         t: &SetonTheme,
@@ -1171,6 +1177,7 @@ impl CaptureView {
         };
         let (hover, rule, fg, danger) = (t.hover, t.rule, t.fg, t.danger);
         let group = SharedString::from("slip-active-ctx");
+        let linked = active.quote.is_some();
 
         div()
             .id("slip-active-context")
@@ -1182,8 +1189,14 @@ impl CaptureView {
             .py(px(6.0))
             .rounded(t.radius)
             .border_1()
-            .border_dashed()
             .border_color(t.hairline)
+            .map(|el| {
+                if linked {
+                    el.bg(t.raised)
+                } else {
+                    el.border_dashed()
+                }
+            })
             .cursor_pointer()
             .hover(move |s| s.bg(hover).border_color(rule))
             .on_click(cx.listener(|view, _, _, cx| {
@@ -1225,7 +1238,7 @@ impl CaptureView {
                             .flex_none()
                             .items_center()
                             .gap(px(4.0))
-                            .child(kbd(t, keycap).text_color(t.faint))
+                            .when(!linked, |el| el.child(kbd(t, keycap).text_color(t.faint)))
                             .child(
                                 div()
                                     .id("slip-active-ctx-dismiss")
@@ -1252,6 +1265,9 @@ impl CaptureView {
                     .truncate()
                     .child(active.title.clone()),
             )
+            .when_some(active.quote.as_deref(), |el, quote| {
+                el.child(quote_block(t, quote, 5))
+            })
             .into_any_element()
     }
 
@@ -1279,12 +1295,14 @@ impl CaptureView {
                     url,
                     display_label,
                     status,
+                    quote,
                 } => links.push(self.render_link_card(
                     t,
                     ix,
                     url,
                     display_label.as_deref(),
                     status.as_deref(),
+                    quote.as_deref(),
                     armed,
                     cx,
                 )),
@@ -1345,7 +1363,15 @@ impl CaptureView {
                 .flex()
                 .flex_col()
                 .gap(px(5.0))
-                .child(caption(t, "From window", None))
+                .child(caption(
+                    t,
+                    if active.quote.is_some() {
+                        "Linked passage"
+                    } else {
+                        "From window"
+                    },
+                    None,
+                ))
                 .child(self.render_active_context_offer(t, active, cx))
         });
         let plates_group = (!stamps.is_empty()).then(|| {

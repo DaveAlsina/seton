@@ -189,6 +189,7 @@ impl DraftModel {
                 url: ctx_url,
                 display_label: ctx_label,
                 status: ctx_status,
+                ..
             } = ctx
                 && ctx_url == url
             {

@@ -5,6 +5,9 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
+#[cfg(target_os = "linux")]
+use crate::live_source::{LiveSource, query_browser, query_zotero};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActiveContextKind {
@@ -26,6 +29,9 @@ pub struct ActiveContext {
     pub subtitle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Passage highlighted in the source; `url` reopens exactly there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
     #[serde(default)]
     pub source_app: String,
 }
@@ -73,7 +79,9 @@ fn detect_linux_hyprland() -> Option<ActiveContext> {
 
     // 1. Zotero
     if class_lower.contains("zotero") {
-        return detect_zotero_context(raw_title);
+        return query_zotero()
+            .map(|live| from_live_source(ActiveContextKind::Zotero, "Zotero", raw_title, live))
+            .or_else(|| detect_zotero_context(raw_title));
     }
 
     // 2. PDF / document viewers
@@ -86,11 +94,22 @@ fn detect_linux_hyprland() -> Option<ActiveContext> {
     // 3. Browsers & media players (YouTube/MPRIS first, then browser history URL)
     if is_browser(&class_lower) || is_media_player(&class_lower) {
         let clean_title = strip_browser_suffix(raw_title);
+        let live = is_browser(&class_lower)
+            .then(|| query_browser(win.pid))
+            .flatten()
+            .map(|live| {
+                let app = browser_label(&class_lower);
+                from_live_source(ActiveContextKind::Webpage, app, &clean_title, live)
+            });
+        // A highlighted passage is more deliberate than a playing video.
+        if live.as_ref().is_some_and(|l| l.quote.is_some()) {
+            return live;
+        }
         if let Some(video) = detect_mpris_media(&clean_title, is_media_player(&class_lower)) {
             return Some(video);
         }
         if is_browser(&class_lower) {
-            return detect_browser_webpage(&class_lower, &clean_title);
+            return live.or_else(|| detect_browser_webpage(&class_lower, &clean_title));
         }
     }
 
@@ -104,8 +123,48 @@ fn detect_linux_hyprland() -> Option<ActiveContext> {
         title: clean_window_title(raw_title, &app_name),
         subtitle: Some(app_name.clone()),
         url: None,
+        quote: None,
         source_app: app_name,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn from_live_source(
+    kind: ActiveContextKind,
+    app: &str,
+    window_title: &str,
+    live: LiveSource,
+) -> ActiveContext {
+    let host = live
+        .url
+        .as_deref()
+        .map(crate::logic::contexts::url_display_host);
+    ActiveContext {
+        kind,
+        title: if live.title.is_empty() {
+            window_title.to_string()
+        } else {
+            live.title
+        },
+        subtitle: live.detail.or(host),
+        url: live.url,
+        quote: live.quote,
+        source_app: app.to_string(),
+    }
+}
+
+fn browser_label(class_lower: &str) -> &'static str {
+    if class_lower.contains("zen") {
+        "Zen Browser"
+    } else if class_lower.contains("firefox") {
+        "Firefox"
+    } else if class_lower.contains("chrome") {
+        "Chrome"
+    } else if class_lower.contains("brave") {
+        "Brave"
+    } else {
+        "Browser"
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -316,6 +375,7 @@ fn detect_mpris_media(clean_window_title: &str, force_media: bool) -> Option<Act
             },
             subtitle,
             url: final_url,
+            quote: None,
             source_app: host_label,
         };
 
@@ -404,6 +464,7 @@ fn detect_document_context(
         title,
         subtitle: Some(app.clone()),
         url,
+        quote: None,
         source_app: app,
     })
 }
@@ -497,6 +558,7 @@ fn detect_zotero_context(raw_title: &str) -> Option<ActiveContext> {
         title: clean,
         subtitle: Some("Zotero".into()),
         url: deep_link,
+        quote: None,
         source_app: "Zotero".into(),
     })
 }
@@ -507,17 +569,7 @@ fn detect_browser_webpage(class_lower: &str, clean_title: &str) -> Option<Active
         return None;
     }
 
-    let app_label = if class_lower.contains("zen") {
-        "Zen Browser"
-    } else if class_lower.contains("firefox") {
-        "Firefox"
-    } else if class_lower.contains("chrome") {
-        "Chrome"
-    } else if class_lower.contains("brave") {
-        "Brave"
-    } else {
-        "Browser"
-    };
+    let app_label = browser_label(class_lower);
 
     let url = if class_lower.contains("zen") {
         find_latest_file_in_subdirs(dirs::home_dir()?.join(".zen"), "places.sqlite")
@@ -548,6 +600,7 @@ fn detect_browser_webpage(class_lower: &str, clean_title: &str) -> Option<Active
         title: clean_title.to_string(),
         subtitle,
         url,
+        quote: None,
         source_app: app_label.to_string(),
     })
 }

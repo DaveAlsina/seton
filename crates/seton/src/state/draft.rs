@@ -709,6 +709,17 @@ impl Draft {
         display_label: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.add_source_context(url, display_label, None, cx)
+    }
+
+    /// Attaches a link together with the highlighted passage it reopens.
+    pub fn add_source_context(
+        &mut self,
+        url: impl Into<String>,
+        display_label: Option<String>,
+        quote: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let raw = url.into();
         let Some(normalized) = normalize_url(&raw) else {
             return false;
@@ -726,6 +737,7 @@ impl Draft {
                 url: normalized,
                 display_label,
                 status,
+                quote,
             },
             cx,
         )

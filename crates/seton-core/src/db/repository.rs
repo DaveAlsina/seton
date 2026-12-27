@@ -178,8 +178,8 @@ impl NoteRepository {
 
             sqlx::query(
                 "INSERT INTO capture_contexts (
-                    id, note_id, context_type, text_context_id, text_value, url_value, url_label, url_title_status, url_title_error, url_title_fetched_at, source_path, managed_path, created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    id, note_id, context_type, text_context_id, text_value, url_value, url_label, url_title_status, url_title_error, url_title_fetched_at, source_path, managed_path, quote, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&persisted.id)
             .bind(&persisted.note_id)
@@ -193,6 +193,7 @@ impl NoteRepository {
             .bind(persisted.url_title_fetched_at.as_deref())
             .bind(persisted.source_path.as_deref())
             .bind(persisted.managed_path.as_deref())
+            .bind(persisted.quote.as_deref())
             .bind(&persisted.created_at)
             .bind(&persisted.updated_at)
             .execute(&mut *tx)
@@ -250,6 +251,7 @@ impl NoteRepository {
                 capture_contexts.url_title_fetched_at,
                 capture_contexts.source_path,
                 capture_contexts.managed_path,
+                capture_contexts.quote,
                 capture_contexts.created_at,
                 capture_contexts.updated_at
              FROM capture_contexts
@@ -1420,6 +1422,7 @@ impl NoteRepository {
                     capture_contexts.url_title_fetched_at,
                     capture_contexts.source_path,
                     capture_contexts.managed_path,
+                    capture_contexts.quote,
                     capture_contexts.created_at,
                     capture_contexts.updated_at
                  FROM capture_contexts
@@ -1523,6 +1526,7 @@ struct CaptureContextRow {
     url_title_fetched_at: Option<String>,
     source_path: Option<String>,
     managed_path: Option<String>,
+    quote: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -1542,6 +1546,7 @@ impl CaptureContextRow {
             url_title_fetched_at: self.url_title_fetched_at,
             source_path: self.source_path,
             managed_path: self.managed_path,
+            quote: self.quote,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -1661,12 +1666,19 @@ fn render_export_note(body: String, capture_contexts: Vec<CaptureContextRow>) ->
 fn export_context_label(context: CaptureContextRow) -> String {
     match context.context_type.as_str() {
         "text" => format!("- {}", context.text_value.unwrap_or_default()),
-        "url" => format!(
-            "- {}",
-            context
-                .url_label
-                .unwrap_or_else(|| context.url_value.unwrap_or_default())
-        ),
+        "url" => match context.quote {
+            Some(quote) => format!(
+                "- [{}]({})\n  > {quote}",
+                context.url_label.as_deref().unwrap_or("source"),
+                context.url_value.unwrap_or_default()
+            ),
+            None => format!(
+                "- {}",
+                context
+                    .url_label
+                    .unwrap_or_else(|| context.url_value.unwrap_or_default())
+            ),
+        },
         "image" => format!(
             "- image: {}",
             context
@@ -1722,7 +1734,7 @@ async fn searchable_tag_text(
         "SELECT
             CASE
                 WHEN capture_contexts.context_type = 'text' THEN trim(COALESCE(text_contexts.label, capture_contexts.text_value, ''))
-                WHEN capture_contexts.context_type = 'url' THEN trim(COALESCE(capture_contexts.url_label, capture_contexts.url_value, ''))
+                WHEN capture_contexts.context_type = 'url' THEN trim(COALESCE(capture_contexts.url_label, capture_contexts.url_value, '') || COALESCE(' ||| ❝ ' || REPLACE(capture_contexts.quote, '|||', '|'), ''))
                 ELSE ''
             END AS value
          FROM capture_contexts
@@ -1771,7 +1783,8 @@ fn parse_highlighted_tags(value: &str) -> Vec<MatchedTag> {
         .split(" ||| ")
         .filter_map(|tag| {
             let trimmed = tag.trim();
-            if trimmed.is_empty() || !trimmed.contains(HIGHLIGHT_START) {
+            // Quoted passages (❝) are searchable but far too long for a chip.
+            if trimmed.starts_with('❝') || !trimmed.contains(HIGHLIGHT_START) {
                 return None;
             }
 
@@ -1805,10 +1818,15 @@ async fn persist_capture_context(
             url_title_fetched_at: None,
             source_path: None,
             managed_path: None,
+            quote: None,
             created_at: now.clone(),
             updated_at: now,
         },
-        CaptureContextInput::Url { url, display_label } => {
+        CaptureContextInput::Url {
+            url,
+            display_label,
+            quote,
+        } => {
             let trimmed_url = url.trim().to_string();
             let pre_captured_label = display_label
                 .as_deref()
@@ -1859,6 +1877,11 @@ async fn persist_capture_context(
                 url_title_fetched_at: metadata.fetched_at,
                 source_path: None,
                 managed_path: None,
+                quote: quote
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .map(str::to_string),
                 created_at: now.clone(),
                 updated_at: now,
             }
@@ -1892,6 +1915,7 @@ async fn persist_capture_context(
                 url_title_fetched_at: None,
                 source_path: final_source,
                 managed_path: Some(final_managed),
+                quote: None,
                 created_at: now.clone(),
                 updated_at: now,
             }
@@ -1912,6 +1936,7 @@ async fn persist_capture_context(
                 url_title_fetched_at: None,
                 source_path: None,
                 managed_path: Some(validated_path.display().to_string()),
+                quote: None,
                 created_at: now.clone(),
                 updated_at: now,
             }
@@ -1938,6 +1963,7 @@ async fn persist_capture_context(
                 url_title_fetched_at: None,
                 source_path: None,
                 managed_path: Some(managed_path.display().to_string()),
+                quote: None,
                 created_at: now.clone(),
                 updated_at: now,
             }
@@ -2247,12 +2273,20 @@ fn compute_content_hash(body: &str, capture_contexts: &[CaptureContextInput]) ->
                 hasher.update(b"text:");
                 hasher.update(text.trim().as_bytes());
             }
-            CaptureContextInput::Url { url, display_label } => {
+            CaptureContextInput::Url {
+                url,
+                display_label,
+                quote,
+            } => {
                 hasher.update(b"url:");
                 hasher.update(url.trim().as_bytes());
                 if let Some(label) = display_label {
                     hasher.update(b":");
                     hasher.update(label.trim().as_bytes());
+                }
+                if let Some(quote) = quote {
+                    hasher.update(b"quote:");
+                    hasher.update(quote.trim().as_bytes());
                 }
             }
             CaptureContextInput::ImageFile { source_path } => {
@@ -2352,6 +2386,7 @@ mod tests {
                     CaptureContextInput::Url {
                         url: "https://example.com".into(),
                         display_label: None,
+                        quote: None,
                     },
                 ],
                 request_analysis: false,
@@ -2375,6 +2410,7 @@ mod tests {
                 capture_contexts: vec![CaptureContextInput::Url {
                     url: "https://example.com/article".into(),
                     display_label: None,
+                    quote: None,
                 }],
                 request_analysis: false,
             })
@@ -2414,6 +2450,7 @@ mod tests {
             capture_contexts: vec![CaptureContextInput::Url {
                 url: "https://example.com/stuck".into(),
                 display_label: None,
+                quote: None,
             }],
             request_analysis: false,
         })
@@ -2434,6 +2471,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keeps_searches_and_exports_the_highlighted_passage() {
+        let repo = test_repo_with_url_fetcher(vec![]).await;
+        let saved = repo
+            .save_note(SaveNoteInput {
+                note_id: None,
+                body: "My thought".into(),
+                capture_contexts: vec![CaptureContextInput::Url {
+                    url: "https://example.com/#:~:text=heliotropic".into(),
+                    display_label: Some("Botany".into()),
+                    quote: Some(" heliotropic plants ".into()),
+                }],
+                request_analysis: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.capture_contexts[0].quote.as_deref(),
+            Some("heliotropic plants")
+        );
+
+        let hits = repo.search_notes("heliotropic", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].matched_tags.is_empty());
+
+        let exported = repo
+            .export_notes_markdown(std::slice::from_ref(&saved.id))
+            .await
+            .unwrap();
+        assert!(exported.contains(
+            "- [Botany](https://example.com/#:~:text=heliotropic)\n  > heliotropic plants"
+        ));
+    }
+
+    #[tokio::test]
     async fn reuses_existing_url_title_metadata_for_duplicate_urls() {
         let repo = test_repo_with_url_fetcher(vec![UrlTitleFetchResult::Resolved(
             "Example Article".into(),
@@ -2445,6 +2516,7 @@ mod tests {
             capture_contexts: vec![CaptureContextInput::Url {
                 url: "https://example.com/article".into(),
                 display_label: None,
+                quote: None,
             }],
             request_analysis: false,
         })
@@ -2459,6 +2531,7 @@ mod tests {
                 capture_contexts: vec![CaptureContextInput::Url {
                     url: "https://example.com/article".into(),
                     display_label: None,
+                    quote: None,
                 }],
                 request_analysis: false,
             })
@@ -2491,6 +2564,7 @@ mod tests {
             capture_contexts: vec![CaptureContextInput::Url {
                 url: "https://example.com/failed".into(),
                 display_label: None,
+                quote: None,
             }],
             request_analysis: false,
         })
@@ -2527,6 +2601,7 @@ mod tests {
             capture_contexts: vec![CaptureContextInput::Url {
                 url: "https://example.com/refresh".into(),
                 display_label: None,
+                quote: None,
             }],
             request_analysis: false,
         })
@@ -2628,6 +2703,7 @@ mod tests {
                 capture_contexts: vec![CaptureContextInput::Url {
                     url: "https://example.com/newer".into(),
                     display_label: None,
+                    quote: None,
                 }],
                 request_analysis: false,
             })
@@ -2644,6 +2720,7 @@ mod tests {
                     CaptureContextInput::Url {
                         url: "https://example.com/older".into(),
                         display_label: None,
+                        quote: None,
                     },
                 ],
                 request_analysis: false,

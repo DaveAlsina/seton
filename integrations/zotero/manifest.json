@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "Seton Capture",
+  "version": "0.1.0",
+  "description": "Links the highlighted passage to the note you are writing in Seton.",
+  "applications": {
+    "zotero": {
+      "id": "capture-zotero@seton.app",
+      "update_url": "https://raw.githubusercontent.com/cbr4l0k/seton/main/integrations/zotero/updates.json",
+      "strict_min_version": "7.0",
+      "strict_max_version": "10.*"
+    }
+  }
+}

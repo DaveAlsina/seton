@@ -139,17 +139,16 @@ impl AppState {
                 prefill.active_context = detect_active_context();
             }
 
-            let capture = cx.global::<Self>().workspace.read(cx).capture.clone();
-            capture.update(cx, |c, cx| {
-                c.prepare_open((!prefill.is_empty()).then_some(prefill.clone()), cx);
-            });
-
             if handle
                 .update(cx, |_, window, _| {
                     window.activate_window();
                 })
                 .is_ok()
             {
+                let capture = cx.global::<Self>().workspace.read(cx).capture.clone();
+                capture.update(cx, |c, cx| {
+                    c.prepare_open((!prefill.is_empty()).then_some(prefill), cx);
+                });
                 if cfg!(not(target_os = "macos")) {
                     cx.activate(true);
                 }
@@ -185,6 +184,7 @@ impl AppState {
         cx.global_mut::<Self>().last_blur_dismiss = None;
 
         capture.update(cx, |c, cx| {
+            c.begin_session(cx);
             c.prepare_open((!prefill.is_empty()).then_some(prefill), cx);
         });
 
@@ -313,6 +313,9 @@ impl AppState {
             && !live.contains(&cap.window_id())
         {
             state.capture_window = None;
+            // The compositor may have closed it without going through dismiss.
+            let capture = state.workspace.clone().read(cx).capture.clone();
+            capture.update(cx, |c, cx| c.settle_session(cx));
         }
         Self::maybe_quit(cx);
     }
@@ -320,7 +323,10 @@ impl AppState {
     pub fn persist_capture_on_quit(cx: &mut App) {
         if let Some(state) = cx.try_global::<Self>() {
             let capture = state.workspace.read(cx).capture.clone();
-            capture.update(cx, |c, cx| c.persist_state(cx));
+            capture.update(cx, |c, cx| {
+                c.settle_session(cx);
+                c.persist_state(cx);
+            });
         }
     }
 

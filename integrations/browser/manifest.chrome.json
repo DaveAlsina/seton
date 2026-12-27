@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Seton Capture",
+  "version": "0.1.0",
+  "description": "Links highlighted text to the note you are writing in Seton.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAl137rdchNrZblRzq0DI7ABIEdkr6uNQTzI2cCDC/2Ad/ilzyYOFGbp4/NHIDPV/7b/IkbnkP+BvChHblQEsu/gzU3uQnefzIuso6Ev2oj5KOsZKOvuRkEsIpmBRgdYeBUR9G1FzZRSZJ6wEWCt7yhjvVBqk212fNM4KoZCgaJPifS8pZU6BmR+OxRHk4Y4cjc3U0oGdYHwbDLgSHKQCY7cqAg0iwV3WfzIpHt0m3vgRVn67JXq/StOF62yv/6J0B3ZrTHxxxVj4YdB4gHQW3tjnDOAJSNKfIusa/gVuwnrMQWFZ138lp8uNTgo2KQQvkF+yRSsV4PVg7vVU2z/opdQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["alarms", "nativeMessaging", "scripting", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" }
+}

@@ -1,6 +1,6 @@
 use gpui::{AppContext, Context, Entity, EventEmitter, Subscription};
 use seton_core::logic::contexts::DraftCaptureContext;
-use seton_core::{ActiveContext, CapturePrefill, CaptureState, NoteDetail};
+use seton_core::{ActiveContext, ActiveContextKind, CapturePrefill, CaptureState, NoteDetail, PendingLink};
 
 use crate::bridge::CoreHandle;
 use crate::state::draft::{Draft, DraftEvent};
@@ -41,9 +41,12 @@ pub struct QuickCapture {
     status: CaptureStatus,
     picking_image: bool,
     /// Optional snapshot of the focused window/video/webpage/PDF/Zotero item
-    /// captured when QuickCapture was summoned. Never attached unless the user
-    /// explicitly pins it (`Alt+C` or click `pin`).
+    /// captured when QuickCapture was summoned. Attached when the user pins it
+    /// (`Alt+C` or click), or by `link_highlight` when it carries a passage.
     active_context: Option<ActiveContext>,
+    /// Draft body when the overlay opened, to tell whether the user wrote
+    /// anything about the current highlight.
+    opened_body: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -59,6 +62,9 @@ impl QuickCapture {
             draft.set_sticky_contexts(persisted.sticky, cx);
             if !persisted.pending_body.is_empty() {
                 draft.set_body(persisted.pending_body.clone(), cx);
+            }
+            for link in persisted.pending_links {
+                draft.add_source_context(link.url, link.label, link.quote, cx);
             }
             if persisted.sticky {
                 for label in &persisted.sticky_labels {
@@ -141,6 +147,7 @@ impl QuickCapture {
             status: CaptureStatus::Idle,
             picking_image: false,
             active_context: None,
+            opened_body: String::new(),
             _subscriptions: vec![sub],
         }
     }
@@ -178,20 +185,55 @@ impl QuickCapture {
             return false;
         };
         let label = match &active.subtitle {
-            Some(sub) if active.kind == seton_core::ActiveContextKind::Video => {
+            Some(sub)
+                if active.kind == ActiveContextKind::Video
+                    || (active.kind == ActiveContextKind::Zotero && sub != "Zotero") =>
+            {
                 format!("{} ({sub})", active.title)
             }
             _ => active.title.clone(),
         };
         let attached = self.draft.update(cx, |draft, cx| {
             if let Some(url) = active.url.as_ref() {
-                draft.add_url_context_with_label(url.clone(), Some(label), cx)
+                draft.add_source_context(url.clone(), Some(label), active.quote.clone(), cx)
             } else {
                 draft.add_text_context(active.title.clone(), cx)
             }
         });
         cx.notify();
         attached
+    }
+
+    /// A highlighted passage belongs to the note unless dismissed. Plain
+    /// windows stay a mere offer.
+    fn link_highlight(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_context
+            .as_ref()
+            .is_some_and(|active| active.quote.is_some())
+        {
+            self.pin_active_context(cx);
+        }
+    }
+
+    /// Links the highlight only if the user wrote something since the overlay
+    /// opened, so peeking at an older draft never picks up a stray passage.
+    fn link_highlight_if_edited(&mut self, cx: &mut Context<Self>) {
+        let body = self.draft.read(cx).body().trim().to_string();
+        if !body.is_empty() && body != self.opened_body.trim() {
+            self.link_highlight(cx);
+        }
+    }
+
+    /// Ends the overlay session when its window goes away, by any route.
+    pub fn settle_session(&mut self, cx: &mut Context<Self>) {
+        self.link_highlight_if_edited(cx);
+        self.active_context = None;
+    }
+
+    pub fn begin_session(&mut self, cx: &mut Context<Self>) {
+        self.settle_session(cx);
+        self.opened_body = self.draft.read(cx).body().to_string();
     }
 
     pub fn dismiss_active_context(&mut self, cx: &mut Context<Self>) {
@@ -214,7 +256,12 @@ impl QuickCapture {
         self.status = CaptureStatus::Idle;
 
         if let Some(prefill) = prefill {
-            self.active_context = prefill.active_context;
+            if prefill.active_context.is_some() {
+                // A second highlight joins the note in progress.
+                self.link_highlight_if_edited(cx);
+                self.active_context = prefill.active_context;
+                self.opened_body = self.draft.read(cx).body().to_string();
+            }
             if let Some(sticky) = prefill.sticky {
                 self.sticky = sticky;
                 self.draft
@@ -293,6 +340,7 @@ impl QuickCapture {
             return;
         }
 
+        self.link_highlight(cx);
         self.status = CaptureStatus::Idle;
         cx.notify();
         self.draft.update(cx, |draft, cx| draft.save(cx));
@@ -313,6 +361,7 @@ impl QuickCapture {
         if self.is_saving(cx) {
             return;
         }
+        self.settle_session(cx);
         self.status = CaptureStatus::Idle;
         self.persist_state(cx);
         cx.emit(CaptureEvent::DismissRequested { from_blur });
@@ -366,6 +415,25 @@ impl QuickCapture {
             sticky: self.sticky,
             sticky_labels: self.sticky_labels.clone(),
             pending_body,
+            pending_links: self
+                .draft
+                .read(cx)
+                .contexts()
+                .iter()
+                .filter_map(|context| match context {
+                    DraftCaptureContext::Url {
+                        url,
+                        display_label,
+                        quote,
+                        ..
+                    } => Some(PendingLink {
+                        url: url.clone(),
+                        label: display_label.clone(),
+                        quote: quote.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect(),
         };
         let paths = CoreHandle::get(cx).paths().clone();
         if let Err(err) = state.save(&paths) {

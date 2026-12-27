@@ -13,7 +13,7 @@ use crate::paths::AppPaths;
 const CAPTURE_STATE_FILE_NAME: &str = "capture-state.json";
 
 /// Lightweight persistent quick-capture state so sticky tags and an unsaved
-/// draft body survive cold-mode process exits.
+/// draft survive cold-mode process exits.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureState {
     #[serde(default)]
@@ -22,6 +22,18 @@ pub struct CaptureState {
     pub sticky_labels: Vec<String>,
     #[serde(default)]
     pub pending_body: String,
+    /// Links attached to the unsaved draft, with the passages they reopen.
+    #[serde(default)]
+    pub pending_links: Vec<PendingLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingLink {
+    pub url: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
 }
 
 impl CaptureState {
@@ -94,6 +106,11 @@ mod tests {
             sticky: true,
             sticky_labels: vec!["reading".into(), "rust".into()],
             pending_body: "Draft thought".into(),
+            pending_links: vec![PendingLink {
+                url: "https://e.com/#:~:text=a".into(),
+                label: Some("Page".into()),
+                quote: Some("a".into()),
+            }],
         };
         state.save(&paths).unwrap();
         assert_eq!(CaptureState::load(&paths), state);
@@ -102,6 +119,7 @@ mod tests {
             sticky: true,
             sticky_labels: vec!["reading".into()],
             pending_body: String::new(),
+            pending_links: vec![],
         };
         updated.save(&paths).unwrap();
         assert_eq!(CaptureState::load(&paths), updated);

@@ -20,7 +20,7 @@ use seton_core::logic::resonance::{GhostReason, GhostTag, ResonantEcho};
 use super::widgets::{
     ChipAction, ChipLook, PopoverOptions, alt_key, chip_body, chip_button, chip_divider,
     context_chip, ghost_button, ghost_tag_pill, jev_status, kbd, meta, mod_key, primary_button,
-    semantic_cue, shortcut, suggestion_popover, url_host,
+    quote_block, semantic_cue, shortcut, suggestion_popover, url_host,
 };
 use super::{MARGIN_WIDTH, SetonShell};
 use crate::actions::{
@@ -986,6 +986,7 @@ impl SetonShell {
                 url,
                 display_label,
                 status,
+                quote,
             } = item
             else {
                 continue;
@@ -1051,6 +1052,9 @@ impl SetonShell {
                             .line_clamp(2)
                             .child(title),
                     )
+                    .when_some(quote.as_deref(), |el, quote| {
+                        el.child(quote_block(t, quote, 6))
+                    })
                     .child(
                         div()
                             .absolute()

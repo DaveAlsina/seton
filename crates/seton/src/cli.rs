@@ -10,6 +10,8 @@ pub enum Command {
         toggle: bool,
         prefill: CapturePrefill,
     },
+    /// Spawned by browsers for the Seton extension, never by hand.
+    NativeHost,
     Help,
     Version,
 }
@@ -78,6 +80,8 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" => Ok(Command::Version),
         "capture" => parse_capture_args(iter),
+        // Browsers append their own arguments (manifest path, extension origin).
+        "native-host" => Ok(Command::NativeHost),
         other => Err(UsageError::new(format!(
             "unknown command or option: {other}"
         ))),
@@ -165,6 +169,10 @@ mod tests {
         );
         assert_eq!(parse(&["seton", "--version"]).unwrap(), Command::Version);
         assert_eq!(parse(&["seton", "-V"]).unwrap(), Command::Version);
+        assert_eq!(
+            parse(&["seton", "native-host", "/manifest.json", "seton@x"]).unwrap(),
+            Command::NativeHost
+        );
     }
 
     #[test]
@@ -206,6 +214,7 @@ mod tests {
                     urls: vec!["https://example.com".into()],
                     text: Some("quick thought".into()),
                     sticky: Some(true),
+                    ..Default::default()
                 },
             }
         );

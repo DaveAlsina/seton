@@ -37,6 +37,22 @@ pub fn url_host(url: &str) -> String {
     host.trim_start_matches("www.").to_string()
 }
 
+/// A passage lifted from a source: set in the prose face behind a thin rule.
+pub fn quote_block(t: &SetonTheme, quote: &str, lines: usize) -> Div {
+    div()
+        .mt(px(3.0))
+        .pl(px(8.0))
+        .border_l_2()
+        .border_color(t.accent)
+        .font_family(t.prose_font.clone())
+        .italic()
+        .text_size(t.small_size)
+        .line_height(relative(1.45))
+        .text_color(t.ink_soft)
+        .line_clamp(lines)
+        .child(quote.to_string())
+}
+
 /// Monospaced metadata text (dates, counts, hints).
 pub fn meta(t: &SetonTheme) -> Div {
     div()

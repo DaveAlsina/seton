@@ -63,6 +63,8 @@ pub enum DraftCaptureContext {
         url: String,
         display_label: Option<String>,
         status: Option<String>,
+        /// The highlighted passage this link reopens.
+        quote: Option<String>,
     },
     Image(DraftImage),
 }
@@ -99,6 +101,7 @@ impl DraftCaptureContext {
                 url,
                 display_label: None,
                 status: Some("pending".into()),
+                quote: None,
             })
         } else {
             Some(Self::Text {
@@ -144,6 +147,7 @@ impl DraftCaptureContext {
                     url: url.to_string(),
                     display_label: ctx.display_label.clone(),
                     status: ctx.url_title_status.clone(),
+                    quote: ctx.quote.clone(),
                 })
             }
             CaptureContextKind::Image => {
@@ -169,8 +173,12 @@ impl DraftCaptureContext {
                 text: label.trim().to_string(),
             },
             Self::Url {
-                url, display_label, ..
+                url,
+                display_label,
+                quote,
+                ..
             } => CaptureContextInput::Url {
+                quote: quote.clone(),
                 url: url.trim().to_string(),
                 display_label: display_label
                     .as_deref()
@@ -432,7 +440,13 @@ pub fn normalize_text_label(value: &str) -> Option<(String, String)> {
 pub fn context_key(context: &DraftCaptureContext) -> String {
     match context {
         DraftCaptureContext::Text { label } => format!("text:{}", label.trim().to_lowercase()),
-        DraftCaptureContext::Url { url, .. } => format!("url:{}", url.trim().to_lowercase()),
+        DraftCaptureContext::Url { url, quote, .. } => {
+            let url = url.trim().to_lowercase();
+            match quote {
+                Some(quote) => format!("url:{url}\n{quote}"),
+                None => format!("url:{url}"),
+            }
+        }
         DraftCaptureContext::Image(DraftImage::Managed { managed_path, .. }) => {
             format!("image-managed:{managed_path}")
         }
@@ -516,6 +530,7 @@ mod tests {
                 url: "https://github.com/foo".into(),
                 display_label: None,
                 status: Some("pending".into()),
+                quote: None,
             })
         );
     }
@@ -536,6 +551,7 @@ mod tests {
             url: "https://gpui.rs/".into(),
             display_label: None,
             status: None,
+            quote: None,
         }];
         assert_eq!(
             unattached_prose_urls(body, &attached),
@@ -576,7 +592,8 @@ mod tests {
             DraftCaptureContext::Url {
                 url: "https://Example.com".into(),
                 display_label: None,
-                status: None
+                status: None,
+                quote: None,
             }
         ));
         assert!(!append_unique_context(
@@ -584,7 +601,8 @@ mod tests {
             DraftCaptureContext::Url {
                 url: "https://example.com".into(),
                 display_label: None,
-                status: None
+                status: None,
+                quote: None,
             }
         ));
         assert_eq!(contexts.len(), 2);
@@ -600,6 +618,28 @@ mod tests {
             draft.to_save_input(),
             CaptureContextInput::ImageManaged {
                 managed_path: "/vault/capture-contexts/images/abc.png".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn highlights_of_one_page_are_distinct_and_survive_saving() {
+        let highlight = |quote: &str| DraftCaptureContext::Url {
+            url: "https://e.com/post".into(),
+            display_label: Some("Post".into()),
+            status: Some("resolved".into()),
+            quote: Some(quote.into()),
+        };
+        let mut contexts = vec![];
+        assert!(append_unique_context(&mut contexts, highlight("one")));
+        assert!(append_unique_context(&mut contexts, highlight("two")));
+        assert!(!append_unique_context(&mut contexts, highlight("two")));
+        assert_eq!(
+            contexts[0].to_save_input(),
+            CaptureContextInput::Url {
+                url: "https://e.com/post".into(),
+                display_label: Some("Post".into()),
+                quote: Some("one".into()),
             }
         );
     }

@@ -142,6 +142,33 @@ seton --help           # Show all CLI flags
 
 Seton stores its database and images in your OS data directory (`com.seton.thoughtinbox`). Override it with `SETON_DATA_DIR`.
 
+## Linking Highlights
+
+Highlight text in Zen, Firefox, Chrome, or Zotero, then run `seton capture`. Seton attaches the passage as a quote with a link that reopens the source at that spot.
+
+### Setup
+
+Install Seton first, then run the setup script from a clone of this repo (Linux only, needs `python3`):
+
+```bash
+integrations/install.sh              # or pass a path: integrations/install.sh /path/to/seton
+```
+
+It packages the add-ons into `~/.local/share/seton-integrations/` (or under `$XDG_DATA_HOME`) and registers Seton with your browsers for the current user.
+
+Next, install the add-on in each app you use:
+
+- **Zen** — The add-on is not signed by Mozilla. In `about:config`, set `xpinstall.signatures.required` to `false`. Then paste `file:///home/<you>/.local/share/seton-integrations/seton-capture.xpi` into the address bar and accept the prompt. This turns the signature check off for every extension in that profile. Alternatively, have Mozilla sign the file as unlisted ("On your own") at [addons.mozilla.org/developers](https://addons.mozilla.org/developers/).
+- **Firefox** — Regular Firefox release builds ignore that setting, so they need the signed file. Only Zen was tested, not Firefox.
+- **Chrome** — Go to `chrome://extensions`, turn on Developer mode, click **Load unpacked**, and pick the `chrome` folder in `seton-integrations`.
+- **Zotero** — Go to **Tools > Plugins**, click the gear icon, choose **Install Plugin From File**, and pick `seton-zotero.xpi`.
+
+### Use
+
+Highlight text, trigger `seton capture`, write, and save. Open the link in the note to go back to that spot.
+
+In a browser's PDF viewer, and in Zen for local `file://` pages, only the page is linked, not the passage.
+
 ## Development
 
 ```bash

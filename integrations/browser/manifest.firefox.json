@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "Seton Capture",
+  "version": "0.1.0",
+  "description": "Links highlighted text to the note you are writing in Seton.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "capture@seton.app",
+      "strict_min_version": "131.0",
+      "data_collection_permissions": { "required": ["browsingActivity", "websiteContent"] }
+    }
+  },
+  "permissions": ["<all_urls>", "alarms", "nativeMessaging", "scripting", "tabs"],
+  "background": { "scripts": ["background.js"], "persistent": true }
+}
